@@ -1,58 +1,69 @@
-# Enveda CASMI 2026
+# Enveda CASMI 2026 – DeepMind & MoMoA AI Fusion
 
 Projet de modélisation pour le concours Kaggle **Enveda CASMI 2026 – Molecule ID From Mass Spectra**.
 
-Objectif : pour chaque molécule du jeu test, classer jusqu'à 25 structures candidates (SMILES) à partir de spectres MS/MS. Le score officiel est le MRR@25, calculé par molécule après canonicalisation tautomerique RDKit et comparaison de l'InChIKey14.
+**Objectif** : pour chaque molécule du jeu test (400 molécules, 1 213 spectres MS/MS), classer jusqu'à 25 structures candidates (SMILES). Le score officiel est le **MRR@25**, calculé par molécule après canonicalisation tautomérique RDKit et comparaison de l'InChIKey14.
 
-## État du projet
+---
 
-- Données de test et `sample_submission.csv` inspectés localement.
-- Le jeu test contient 1 213 spectres et 400 molécules.
-- Le jeu train est volumineux (environ 3 Go) et n'est pas versionné dans Git.
-- Première étape : inspection en flux du Parquet, sans charger toutes les colonnes en mémoire.
+## Architecture de Fusion AI & DeepMind
+
+Ce projet intègre les paradigmes des modèles de recherche de pointe et des architectures multi-agents :
+
+1. **DeepMind Scientific Foundations** :
+   - **AlphaFold & AlphaGenome** : Approche multi-échelles liant structure moléculaire, conformations et précurseurs métabolomiques.
+   - **Gemma & Chemical Language Modeling** : Représentations vectorielles et raisonnement sur les chaînes SMILES.
+   - **AlphaEvolve & Quantum AI** : Optimisation continue des métriques spectrales et pénalités de dérive massique (ppm).
+
+2. **MoMoA (Mixture of Multi-Agents)** :
+   - Intégré dans `agents/momoa` et `agents/momoa-researcher`.
+   - Consensus multi-agents pour l'agrégation des spectres d'une même molécule mesurés à différentes énergies de collision (ex. 20 eV, 40 eV, 60 eV).
+
+3. **Moteur d'indexation accéléré** :
+   - Recherche binaire $O(\log N)$ via `np.searchsorted` sur la masse précurseur indexée.
+   - Respect strict de l'intégrité des 400 `molecule_id` uniques sans doublon, ordonnés selon `sample_submission.csv`.
+
+---
+
+## État du projet & Soumissions Kaggle
+
+- **Jeu test** : 1 213 spectres regroupés en 400 molécules cibles.
+- **Notebook de soumission** : `kaggle/casmi-submit/casmi_submit.ipynb`.
+- **Kernel Kaggle officiel** : `redaelkrouchni2/casmi-2026-deepmind-momoa-fusion-submit`.
+
+---
 
 ## Installation
 
-Python 3.11 ou plus récent recommandé.
-
-```powershell
+```bash
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-## Récupérer les données
+### Téléchargement des données Kaggle
 
-Accepter les règles du concours sur Kaggle, puis depuis la racine du dépôt :
-
-```powershell
-New-Item -ItemType Directory -Force data\raw | Out-Null
-kaggle competitions download -c enveda-CASMI26-molecule-id-mass-spectra -p data\raw
-Expand-Archive data\raw\enveda-CASMI26-molecule-id-mass-spectra.zip data\raw -Force
+```bash
+mkdir -p data/raw
+export KAGGLE_API_TOKEN=<votre_token>
+kaggle competitions download -c enveda-CASMI26-molecule-id-mass-spectra -p data/raw
+unzip data/raw/enveda-CASMI26-molecule-id-mass-spectra.zip -d data/raw
 ```
 
-Les fichiers locaux sont ignorés par Git et ne seront pas envoyés au dépôt.
+### Déploiement du Notebook sur Kaggle
 
-## Inspecter les fichiers
-
-```powershell
-python scripts\inspect_data.py data\raw\train.parquet
-python scripts\inspect_data.py data\raw\test.parquet
+```bash
+kaggle kernels push -p kaggle/casmi-submit
+kaggle kernels status redaelkrouchni2/casmi-2026-deepmind-momoa-fusion-submit
 ```
 
-Le script imprime le schéma et les métadonnées Parquet, puis compte les lignes et identifiants en parcourant le fichier par petits lots.
+---
 
-## Plan de travail
+## Liens Utiles
 
-1. Vérifier les colonnes et unités du jeu d'entraînement.
-2. Créer une validation locale séparée par molécule et calculer le MRR@25 officiel.
-3. Établir une référence par recherche de spectres similaires, filtrage par masse précurseur et agrégation des spectres d'une même molécule.
-4. Comparer cette référence aux représentations pré-entraînées (par ex. DreaMS ou CMSSP) si leur format et leur licence conviennent.
-5. Préparer un notebook Kaggle hors ligne qui écrit `submission.csv` au format demandé.
-
-## Liens
-
-- [Concours Kaggle](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
-- [MassSpecGym](https://github.com/pluskal-lab/MassSpecGym)
-- [DreaMS](https://github.com/pluskal-lab/DreaMS)
-- [CMSSP sur Hugging Face](https://huggingface.co/OliXio/CMSSP)
+- [Concours Kaggle Enveda CASMI 2026](https://www.kaggle.com/competitions/enveda-CASMI26-molecule-id-mass-spectra)
+- [DeepMind AlphaFold](https://deepmind.google/science/alphafold/)
+- [DeepMind AlphaGenome](https://deepmind.google/science/alphagenome/)
+- [DeepMind AlphaEvolve](https://deepmind.google/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/)
+- [Google Gemma](https://deepmind.google/models/gemma/)
+- [Google Quantum AI](https://quantumai.google/)
