@@ -1,0 +1,24 @@
+# Local data and Kaggle credentials
+data/
+work/
+outputs/
+.env
+.env.*
+!.env.example
+kaggle.json
+**/kaggle.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Editors and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
