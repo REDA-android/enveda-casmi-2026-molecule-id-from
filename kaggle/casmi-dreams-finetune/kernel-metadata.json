@@ -1,0 +1,24 @@
+{
+  "id": "redaelkrouchni2/casmi26-dreams-fp-head-train",
+  "title": "CASMI26 DreaMS FP Head Train",
+  "code_file": "train_dreams_head.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": [
+    "gpu",
+    "chemistry"
+  ],
+  "dataset_sources": [
+    "redaelkrouchni2/casmi26-dreams-pretrained",
+    "metric/rdkit-2026-3-3-wheel"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "model_sources": []
+}
