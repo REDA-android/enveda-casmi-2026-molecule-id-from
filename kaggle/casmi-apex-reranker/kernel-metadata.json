@@ -29,7 +29,8 @@
     "ahmedberatozer/casmi26-glacier",
     "ahmedberatozer/casmi26-iceberg",
     "sanpier/catalogue-experiment-saner",
-    "metric/rdkit-2026-3-3-wheel"
+    "metric/rdkit-2026-3-3-wheel",
+    "redaelkrouchni2/casmi26-custom-reranker-models"
   ],
   "kernel_sources": [
     "popwenman/casmi26-scorer-train-v80"

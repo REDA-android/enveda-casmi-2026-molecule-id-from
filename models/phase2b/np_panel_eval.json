@@ -1,0 +1,23 @@
+{
+  "reference_in_other_libraries": {
+    "molecules": 250,
+    "base_mrr25": 0.95483,
+    "calibrated_mrr25": 0.9632,
+    "delta": 0.00837,
+    "best_pop_alpha": 0.2
+  },
+  "structure_in_pool_no_reference": {
+    "molecules": 250,
+    "base_mrr25": 0.97064,
+    "calibrated_mrr25": 0.97166,
+    "delta": 0.00102,
+    "best_pop_alpha": 0.2
+  },
+  "structure_removed_from_pool": {
+    "molecules": 250,
+    "base_mrr25": 0.36053,
+    "calibrated_mrr25": 0.36053,
+    "delta": 0.0,
+    "best_pop_alpha": 0.0
+  }
+}
