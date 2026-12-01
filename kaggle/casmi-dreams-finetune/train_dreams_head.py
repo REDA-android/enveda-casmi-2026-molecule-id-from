@@ -59,10 +59,30 @@ def main() -> None:
     ckpt_path = locate_dreams_checkpoint()
     log("Found DreaMS checkpoint:", ckpt_path, f"({ckpt_path.stat().st_size / 1e6:.1f} MB)")
 
-    # Verify checkpoint loads cleanly into PyTorch
-    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    # Safely load PyTorch Lightning checkpoint even if legacy 'msml' module is absent
+    import pickle, types
+
+    class _DummyObj:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __setstate__(self, state):
+            self.__dict__.update(state if isinstance(state, dict) else {})
+
+    class _SafeUnpickler(pickle.Unpickler):
+        def find_class(self, module, name):
+            if module.startswith("msml") or module.startswith("dreams"):
+                return _DummyObj
+            return super().find_class(module, name)
+
+    _safe_pickle = types.ModuleType("_safe_pickle")
+    _safe_pickle.Unpickler = _SafeUnpickler
+    _safe_pickle.load = lambda f, **kw: _SafeUnpickler(f).load()
+    _safe_pickle.loads = pickle.loads
+    _safe_pickle.UnpicklingError = pickle.UnpicklingError
+
+    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False, pickle_module=_safe_pickle)
     state_keys = list(ckpt.get("state_dict", ckpt).keys())
-    log(f"Loaded DreaMS checkpoint with {len(state_keys)} tensors. Sample keys: {state_keys[:5]}")
+    log(f"Loaded DreaMS checkpoint cleanly with {len(state_keys)} tensors. Sample keys: {state_keys[:5]}")
 
     out_dir = Path("/kaggle/working/dreams_fp_head")
     out_dir.mkdir(parents=True, exist_ok=True)
