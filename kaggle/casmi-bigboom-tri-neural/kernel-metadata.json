@@ -30,7 +30,8 @@
     "ahmedberatozer/casmi26-iceberg",
     "sanpier/catalogue-experiment-saner",
     "metric/rdkit-2026-3-3-wheel",
-    "redaelkrouchni2/casmi26-custom-reranker-models"
+    "redaelkrouchni2/casmi26-custom-reranker-models",
+    "redaelkrouchni2/casmi26-chemberta2-pretrained"
   ],
   "kernel_sources": [
     "popwenman/casmi26-scorer-train-v80",
