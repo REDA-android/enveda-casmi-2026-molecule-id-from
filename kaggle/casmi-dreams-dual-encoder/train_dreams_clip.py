@@ -303,24 +303,43 @@ def main() -> None:
 
     train_hits = sorted(Path("/kaggle/input").rglob("train.parquet"))
     assert train_hits, "train.parquet not found"
-    cols = ["inchikey14", "normalized_smiles", "precursor_mz", "ms2_mzs", "ms2_normalized_intensities"]
+    cols = [
+        "inchikey14",
+        "normalized_smiles",
+        "ingest_lib",
+        "base_peak_intensity",
+        "precursor_mz",
+        "ms2_mzs",
+        "ms2_normalized_intensities",
+    ]
     df = pd.read_parquet(train_hits[0], columns=cols)
     log(f"Loaded train.parquet: {len(df):,} rows, unique inchikey14={df['inchikey14'].nunique():,}")
 
-    # Take up to 3 spectra per unique inchikey14 for multi-spectrum pooling
+    # Prioritize natural-product libraries & higher-intensity spectra first when sampling up to 3 spectra/mol
+    NP_LIBS = {"enveda-np-examples", "riken", "gnps", "massbank", "mona", "spectraverse", "msdial", "masaryk"}
+    df["_is_np"] = df["ingest_lib"].astype(str).isin(NP_LIBS).astype(np.int8)
+    bpi = pd.to_numeric(df["base_peak_intensity"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+    df["_qscore"] = np.where(bpi > 0, np.clip(np.log1p(bpi) / 10.0, 0.5, 1.5), 1.0).astype(np.float32)
+    df = df.sort_values(["_is_np", "_qscore"], ascending=[False, False], kind="mergesort")
     df_s = df.groupby("inchikey14", sort=False).head(3).reset_index(drop=True)
-    log(f"Multi-spectrum pool (up to 3 spectra/mol): {len(df_s):,} spectra across {df_s['inchikey14'].nunique():,} molecules")
+    log(f"Multi-spectrum pool (up to 3 spectra/mol): {len(df_s):,} spectra across {df_s['inchikey14'].nunique():,} molecules (NP spectra={(df_s['_is_np']==1).sum():,})")
 
-    # Map inchikey14 -> contiguous index & smiles
+    # Map inchikey14 -> contiguous index, smiles, and molecule-level NP domain weight (3.0 for NP, 1.0 for enveda-180 synthetic)
     ik_to_idx: dict[str, int] = {}
     idx_to_smi: list[str] = []
+    idx_to_npw: list[float] = []
     row_mol_idx = np.empty(len(df_s), dtype=np.int32)
-    for i, (ik, smi) in enumerate(zip(df_s["inchikey14"].values, df_s["normalized_smiles"].values)):
+    row_spec_w = df_s["_qscore"].to_numpy(dtype=np.float32)
+    for i, (ik, smi, is_np) in enumerate(zip(df_s["inchikey14"].values, df_s["normalized_smiles"].values, df_s["_is_np"].values)):
         mi = ik_to_idx.get(ik)
         if mi is None:
             mi = len(idx_to_smi)
             ik_to_idx[ik] = mi
             idx_to_smi.append(smi)
+            idx_to_npw.append(3.0 if int(is_np) == 1 else 1.0)
+        else:
+            if int(is_np) == 1:
+                idx_to_npw[mi] = 3.0
         row_mol_idx[i] = mi
 
     n_mols = len(idx_to_smi)
@@ -328,30 +347,34 @@ def main() -> None:
     emb_cnt = np.zeros(n_mols, dtype=np.int32)
 
     BATCH = 512
-    batch_specs, batch_mids = [], []
+    batch_specs, batch_mids, batch_ws = [], [], []
     for row_idx, row in enumerate(df_s.itertuples(index=False)):
         batch_specs.append(preprocess_spectrum(row.precursor_mz, row.ms2_mzs, row.ms2_normalized_intensities))
         batch_mids.append(int(row_mol_idx[row_idx]))
+        batch_ws.append(float(row_spec_w[row_idx]))
         if len(batch_specs) == BATCH:
             t_in = torch.from_numpy(np.stack(batch_specs)).to(device)
             e = F.normalize(backbone(t_in).float(), dim=-1).cpu().numpy()
-            np.add.at(emb_sum, batch_mids, e)
+            w = np.asarray(batch_ws, dtype=np.float32)[:, None]
+            np.add.at(emb_sum, batch_mids, e * w)
             np.add.at(emb_cnt, batch_mids, 1)
-            batch_specs, batch_mids = [], []
+            batch_specs, batch_mids, batch_ws = [], [], []
             if (row_idx + 1) % 51200 == 0:
                 log(f"Extracted DreaMS embeddings for {row_idx + 1:,}/{len(df_s):,} spectra...")
     if batch_specs:
         t_in = torch.from_numpy(np.stack(batch_specs)).to(device)
         e = F.normalize(backbone(t_in).float(), dim=-1).cpu().numpy()
-        np.add.at(emb_sum, batch_mids, e)
+        w = np.asarray(batch_ws, dtype=np.float32)[:, None]
+        np.add.at(emb_sum, batch_mids, e * w)
         np.add.at(emb_cnt, batch_mids, 1)
 
     del df, df_s, backbone
     torch.cuda.empty_cache()
 
-    # Average and re-normalize molecule embeddings
+    # Quality-weighted pooled & re-normalized molecule embeddings
     norms = np.linalg.norm(emb_sum, axis=1, keepdims=True)
     X_all = np.nan_to_num(emb_sum / np.maximum(norms, 1e-8), nan=0.0).astype(np.float32)
+    W_all = np.asarray(idx_to_npw, dtype=np.float32)
     del emb_sum
 
     # Compute Morgan-2048 + MACCS-167 molecule vectors
@@ -364,8 +387,9 @@ def main() -> None:
             valid_mask[mi] = True
     X_emb = X_all[valid_mask]
     Y_mol = Y_mol[valid_mask]
-    del X_all
-    log(f"Multi-spectrum molecule table ready: X_emb={X_emb.shape}, Y_mol={Y_mol.shape}, avg_spectra={emb_cnt[valid_mask].mean():.2f}")
+    W_np = W_all[valid_mask]
+    del X_all, W_all
+    log(f"Multi-spectrum molecule table ready: X_emb={X_emb.shape}, Y_mol={Y_mol.shape}, NP_mols={(W_np>1.5).sum():,}, avg_spectra={emb_cnt[valid_mask].mean():.2f}")
 
     # Leak-free 90/10 split by unique inchikey14
     n = len(X_emb)
@@ -373,8 +397,12 @@ def main() -> None:
     n_val = max(2000, int(0.1 * n))
     va_idx, tr_idx = perm[:n_val], perm[n_val:]
 
-    tr_ds = TensorDataset(torch.from_numpy(X_emb[tr_idx]), torch.from_numpy(Y_mol[tr_idx]))
-    va_ds = TensorDataset(torch.from_numpy(X_emb[va_idx]), torch.from_numpy(Y_mol[va_idx]))
+    # Save exact training bit base rates pi_k for CSI:FingerID Bayesian Present+Absent Log-Odds scoring
+    fp_bit_prior = np.clip(Y_mol[tr_idx, :2048].mean(axis=0, dtype=np.float64), 1e-4, 1.0 - 1e-4).astype(np.float32)
+    prior_t = torch.from_numpy(fp_bit_prior).to(device)
+
+    tr_ds = TensorDataset(torch.from_numpy(X_emb[tr_idx]), torch.from_numpy(Y_mol[tr_idx]), torch.from_numpy(W_np[tr_idx]))
+    va_ds = TensorDataset(torch.from_numpy(X_emb[va_idx]), torch.from_numpy(Y_mol[va_idx]), torch.from_numpy(W_np[va_idx]))
     tr_loader = DataLoader(tr_ds, batch_size=1024, shuffle=True, drop_last=True)
     va_loader = DataLoader(va_ds, batch_size=1024, shuffle=False)
 
@@ -382,7 +410,6 @@ def main() -> None:
     opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-2)
     EPOCHS = 40
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
-    bce_fn = nn.BCEWithLogitsLoss()
 
     best_score = 0.0
     best_metrics = {}
@@ -390,20 +417,26 @@ def main() -> None:
     for ep in range(1, EPOCHS + 1):
         model.train()
         tr_loss = 0.0
-        for bx, bm in tr_loader:
+        for bx, bm, bw in tr_loader:
             bx = bx.to(device)
             bm = bm.to(device, dtype=torch.float32)
+            bw = bw.to(device, dtype=torch.float32)
+            bw_norm = bw / bw.mean().clamp(min=1e-6)
             by_fp = bm[:, :2048]
             opt.zero_grad()
             with torch.amp.autocast("cuda", enabled=torch.cuda.is_available()):
                 fp_logits, z_spec = model.encode_spec(bx)
                 z_mol = model.encode_mol(bm)
-                bce = bce_fn(fp_logits, by_fp)
-                cos_loss = 1.0 - F.cosine_similarity(torch.sigmoid(fp_logits), by_fp, dim=-1).mean()
+                bce_per = F.binary_cross_entropy_with_logits(fp_logits, by_fp, reduction="none").mean(dim=-1)
+                bce = (bce_per * bw_norm).mean()
+                cos_per = 1.0 - F.cosine_similarity(torch.sigmoid(fp_logits), by_fp, dim=-1)
+                cos_loss = (cos_per * bw_norm).mean()
                 scale = model.logit_scale.exp().clamp(max=50.0)
                 logits_clip = scale * (z_spec @ z_mol.T)
                 labels = torch.arange(len(bx), device=device)
-                clip_loss = 0.5 * (F.cross_entropy(logits_clip, labels) + F.cross_entropy(logits_clip.T, labels))
+                clip_s2m = (F.cross_entropy(logits_clip, labels, reduction="none") * bw_norm).mean()
+                clip_m2s = (F.cross_entropy(logits_clip.T, labels, reduction="none") * bw_norm).mean()
+                clip_loss = 0.5 * (clip_s2m + clip_m2s)
                 loss = 0.35 * bce + 0.35 * cos_loss + 0.30 * clip_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -412,47 +445,60 @@ def main() -> None:
         sched.step()
 
         model.eval()
-        cos_sum, clip_cos_sum, r1_sum, mrr_sum, cnt = 0.0, 0.0, 0.0, 0.0, 0
+        cos_sum, clip_mrr_sum, csi_mrr_sum, np_csi_mrr_sum, np_cnt, cnt = 0.0, 0.0, 0.0, 0.0, 0, 0
         with torch.no_grad():
-            for bx, bm in va_loader:
+            for bx, bm, bw in va_loader:
                 bx = bx.to(device)
                 bm = bm.to(device, dtype=torch.float32)
+                bw = bw.to(device, dtype=torch.float32)
                 by_fp = bm[:, :2048]
                 fp_logits, z_spec = model.encode_spec(bx)
                 z_mol = model.encode_mol(bm)
-                probs = torch.sigmoid(fp_logits)
+                probs = torch.sigmoid(fp_logits).clamp(1e-4, 1.0 - 1e-4)
                 cos_sum += F.cosine_similarity(probs, by_fp, dim=-1).sum().item()
-                sim = z_spec @ z_mol.T
-                clip_cos_sum += sim.diag().sum().item()
-                # Batch retrieval MRR@25 (among 1024 unseen validation molecules!)
-                ranks = (sim > sim.diag().unsqueeze(1)).sum(dim=1) + 1
-                r1_sum += (ranks == 1).float().sum().item()
-                mrr_sum += torch.where(ranks <= 25, 1.0 / ranks.float(), torch.zeros_like(ranks, dtype=torch.float32)).sum().item()
+
+                # CLIP 512-dim batch retrieval MRR@25
+                sim_clip = z_spec @ z_mol.T
+                ranks_clip = (sim_clip > sim_clip.diag().unsqueeze(1)).sum(dim=1) + 1
+                clip_mrr_sum += torch.where(ranks_clip <= 25, 1.0 / ranks_clip.float(), torch.zeros_like(ranks_clip, dtype=torch.float32)).sum().item()
+
+                # CSI:FingerID Bayesian Present+Absent Log-Odds batch retrieval MRR@25
+                log_p1 = torch.log(probs / prior_t)
+                log_p0 = torch.log((1.0 - probs) / (1.0 - prior_t))
+                sim_csi = log_p1 @ by_fp.T + log_p0 @ (1.0 - by_fp).T
+                ranks_csi = (sim_csi > sim_csi.diag().unsqueeze(1)).sum(dim=1) + 1
+                rr_csi = torch.where(ranks_csi <= 25, 1.0 / ranks_csi.float(), torch.zeros_like(ranks_csi, dtype=torch.float32))
+                csi_mrr_sum += rr_csi.sum().item()
+                np_mask = bw > 1.5
+                if np_mask.any():
+                    np_csi_mrr_sum += rr_csi[np_mask].sum().item()
+                    np_cnt += int(np_mask.sum().item())
                 cnt += len(bx)
         va_fp_cos = cos_sum / max(cnt, 1)
-        va_clip_cos = clip_cos_sum / max(cnt, 1)
-        va_r1 = r1_sum / max(cnt, 1)
-        va_mrr25 = mrr_sum / max(cnt, 1)
-        combo = 0.5 * va_fp_cos + 0.5 * va_mrr25
+        va_clip_mrr = clip_mrr_sum / max(cnt, 1)
+        va_csi_mrr = csi_mrr_sum / max(cnt, 1)
+        va_np_csi_mrr = np_csi_mrr_sum / max(np_cnt, 1)
+        combo = 0.4 * va_csi_mrr + 0.3 * va_clip_mrr + 0.3 * va_np_csi_mrr
         if combo > best_score:
             best_score = combo
             best_metrics = {
                 "val_fp_cos": round(va_fp_cos, 5),
-                "val_clip_cos": round(va_clip_cos, 5),
-                "val_batch1024_r1": round(va_r1, 5),
-                "val_batch1024_mrr25": round(va_mrr25, 5),
+                "val_b1024_clip_mrr25": round(va_clip_mrr, 5),
+                "val_b1024_csi_mrr25": round(va_csi_mrr, 5),
+                "val_b1024_np_csi_mrr25": round(va_np_csi_mrr, 5),
                 "n_molecules": int(n),
                 "epoch": ep,
             }
             best_state = {k: v.cpu() for k, v in model.state_dict().items()}
         if ep % 5 == 0 or ep == 1 or ep == EPOCHS:
-            log(f"Ep {ep:02d}/{EPOCHS} | loss={tr_loss/len(tr_idx):.4f} | fp_cos={va_fp_cos:.5f} | clip_cos={va_clip_cos:.5f} | b1024_R1={va_r1:.4f} | b1024_MRR25={va_mrr25:.4f}")
+            log(f"Ep {ep:02d}/{EPOCHS} | loss={tr_loss/len(tr_idx):.4f} | fp_cos={va_fp_cos:.5f} | clip_MRR25={va_clip_mrr:.4f} | CSI_MRR25={va_csi_mrr:.4f} | NP_CSI_MRR25={va_np_csi_mrr:.4f}")
 
     out_dir = Path("/kaggle/working/dreams_dual_encoder")
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "state_dict": best_state,
+            "fp_bit_prior": fp_bit_prior,
             "in_dim": 1024,
             "mol_dim": 2215,
             "hidden_dim": 1536,
@@ -462,7 +508,7 @@ def main() -> None:
         out_dir / "dreams_dual_encoder_v6.pt",
     )
     (out_dir / "metrics.json").write_text(json.dumps(best_metrics, indent=2))
-    log("DONE! Saved DreaMS v6 Multi-Spectrum CLIP Dual-Encoder:", json.dumps(best_metrics))
+    log("DONE! Saved DreaMS v6 Multi-Spectrum NP-Weighted CLIP+CSI Dual-Encoder:", json.dumps(best_metrics))
 
 
 if __name__ == "__main__":
