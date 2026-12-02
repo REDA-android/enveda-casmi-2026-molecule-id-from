@@ -332,8 +332,7 @@ def main() -> None:
         batch_iks.append(row.inchikey14)
         if len(batch_specs) == BATCH:
             t_in = torch.from_numpy(np.stack(batch_specs)).to(device)
-            with torch.amp.autocast("cuda", enabled=torch.cuda.is_available()):
-                e = backbone(t_in).float().cpu().numpy()
+            e = F.normalize(backbone(t_in).float(), dim=-1).cpu().numpy()
             embs_list.append(e)
             fps_list.append(np.stack(batch_fps))
             ik_list.extend(batch_iks)
@@ -342,15 +341,14 @@ def main() -> None:
                 log(f"Extracted DreaMS embeddings for {len(ik_list):,} molecules...")
     if batch_specs:
         t_in = torch.from_numpy(np.stack(batch_specs)).to(device)
-        with torch.amp.autocast("cuda", enabled=torch.cuda.is_available()):
-            e = backbone(t_in).float().cpu().numpy()
+        e = F.normalize(backbone(t_in).float(), dim=-1).cpu().numpy()
         embs_list.append(e)
         fps_list.append(np.stack(batch_fps))
         ik_list.extend(batch_iks)
 
-    X_emb = np.vstack(embs_list).astype(np.float32)
+    X_emb = np.nan_to_num(np.vstack(embs_list).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     Y_fp = np.vstack(fps_list).astype(np.float32)
-    log(f"Extraction complete: X_emb={X_emb.shape}, Y_fp={Y_fp.shape}")
+    log(f"Extraction complete: X_emb={X_emb.shape}, finite={np.isfinite(X_emb).all()}, norm_mean={np.linalg.norm(X_emb, axis=1).mean():.4f}")
 
     # Leak-free 90/10 split by unique inchikey14
     n = len(X_emb)
