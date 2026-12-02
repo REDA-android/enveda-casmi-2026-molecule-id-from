@@ -313,11 +313,9 @@ def main() -> None:
     df = pd.read_parquet(train_hits[0], columns=cols)
     log(f"Loaded train.parquet: {len(df):,} rows, unique inchikey14={df['inchikey14'].nunique():,}")
 
-    # Sample 1 representative spectrum per unique molecule up to 100,000 molecules for high diversity
+    # Use ALL unique molecules in train.parquet (275,810 molecules) for maximum chemical diversity
     df_u = df.drop_duplicates("inchikey14").reset_index(drop=True)
-    if len(df_u) > 100_000:
-        df_u = df_u.sample(n=100_000, random_state=2026).reset_index(drop=True)
-    log(f"Training pool: {len(df_u):,} unique molecules")
+    log(f"Training pool (ALL unique molecules): {len(df_u):,}")
 
     # Compute 2048-bit fingerprints and DreaMS 1024-dim embeddings in batches
     embs_list, fps_list, ik_list = [], [], []
