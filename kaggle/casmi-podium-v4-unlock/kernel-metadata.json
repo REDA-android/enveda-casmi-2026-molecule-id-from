@@ -1,0 +1,44 @@
+{
+  "id": "redaelkrouchni2/casmi26-podium-v4-r1unlock",
+  "title": "CASMI26 Podium v4 R1Unlock",
+  "code_file": "casmi_podium_v4.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": [
+    "gpu",
+    "chemistry"
+  ],
+  "dataset_sources": [
+    "samartalwar/casmi-2026-spectral-library-massbankharmonized",
+    "sanpier/casmi-spectrum-model-v1",
+    "taeyangg4/casmi26-extlib-gnps-full",
+    "dmitriigluzdov/casmi26-fold-safe-fpnet",
+    "taeyangg4/casmi26-fr3to25-clean",
+    "dmitriigluzdov/casmi26-natural-product-knowledge-table",
+    "dmitriigluzdov/casmi26-natural-product-panel-benchmark",
+    "dmitriigluzdov/casmi26-pubchem-popularity-prior",
+    "dmitriigluzdov/casmi26-attributed-v4g-reproduction-assets",
+    "bgunshui/casmi26-scorer-v2-model",
+    "ishankarnick/casmi-scorer-x1full",
+    "ishankarnick/casmi26-vt0",
+    "ishankarnick/casmi26-vtlp",
+    "ahmedberatozer/casmi26-glacier",
+    "ahmedberatozer/casmi26-iceberg",
+    "sanpier/catalogue-experiment-saner",
+    "metric/rdkit-2026-3-3-wheel",
+    "redaelkrouchni2/casmi26-custom-reranker-models",
+    "redaelkrouchni2/casmi26-chemberta2-pretrained"
+  ],
+  "kernel_sources": [
+    "popwenman/casmi26-scorer-train-v80",
+    "redaelkrouchni2/casmi26-scorer-train-v120-bigboom"
+  ],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "model_sources": []
+}
