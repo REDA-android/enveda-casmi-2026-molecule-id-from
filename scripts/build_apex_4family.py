@@ -188,23 +188,29 @@ try:
         _pm = _dty.ModuleType('safe_dpk')
         _pm.Unpickler = _DUnp
         _pm.load = lambda f, **kw: _DUnp(f).load()
+        _pm.loads = _dpk.loads
         _pm.UnpicklingError = _dpk.UnpicklingError
-        _raw_ck = _dth.load(_ckpt_hits[0], map_location='cpu', weights_only=False, pickle_module=_pm)
-        _rsd = _raw_ck['state_dict'] if isinstance(_raw_ck, dict) and 'state_dict' in _raw_ck else _raw_ck
-        _dsd = {k[6:]: v for k, v in _rsd.items() if k.startswith('model.')}
+        _raw_ck = _dth.load(str(_ckpt_hits[0]), map_location='cpu', weights_only=False, pickle_module=_pm)
+        _rsd = _raw_ck.get('state_dict', _raw_ck) if isinstance(_raw_ck, dict) else _raw_ck
+        _dsd = {(k[9:] if k.startswith('backbone.') else k): v for k, v in _rsd.items()}
 
         class _DFourier(_dnn.Module):
-            def __init__(self, shape): super().__init__(); self.register_buffer('b', _dth.zeros(shape))
+            def __init__(self, shape): super().__init__(); self.b = _dnn.Parameter(_dth.zeros(shape), requires_grad=False)
             def forward(self, x):
-                p = 2.0 * _dm.pi * x * self.b
-                return _dth.cat([_dth.sin(p), _dth.cos(p)], dim=-1)
+                z = 2.0 * _dm.pi * (x @ self.b)
+                return _dth.cat((_dth.cos(z), _dth.sin(z)), dim=-1)
         class _DMLP(_dnn.Module):
             def __init__(self, sd, pref):
                 super().__init__()
-                idxs = sorted({int(k.split('.')[2]) for k in sd if k.startswith(f'{pref}.mlp.') and k.endswith('.weight')})
-                lm = {i: _dnn.Linear(sd[f'{pref}.mlp.{i}.weight'].shape[1], sd[f'{pref}.mlp.{i}.weight'].shape[0], bias=(f'{pref}.mlp.{i}.bias' in sd)) for i in idxs}
-                self.mlp = _dnn.Sequential(*[lm[i] if i in lm else _dnn.ReLU() for i in range(max(idxs)+1)])
-            def forward(self, x): return self.mlp(x)
+                idxs = sorted({int(k.split('.')[2]) for k in sd if k.startswith(f'{pref}.ff.') and k.endswith('.weight')})
+                mx = max(idxs)
+                sl = [_dnn.Identity() for _ in range(mx + 2)]
+                for i in idxs:
+                    w = sd[f'{pref}.ff.{i}.weight']
+                    sl[i] = _dnn.Linear(w.shape[1], w.shape[0], bias=(f'{pref}.ff.{i}.bias' in sd))
+                    if i + 1 < len(sl): sl[i + 1] = _dnn.ReLU()
+                self.ff = _dnn.Sequential(*sl)
+            def forward(self, x): return self.ff(x)
         class _DMHA(_dnn.Module):
             def __init__(self, d, h, hb, dg):
                 super().__init__()

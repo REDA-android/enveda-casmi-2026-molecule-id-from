@@ -34,9 +34,13 @@ try:
     RDLogger.DisableLog("rdApp.*")
 except ImportError:
     import subprocess
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
     whls = sorted(Path("/kaggle/input").rglob("rdkit*.whl"))
-    if whls:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", str(whls[0])])
+    picked = [w for w in whls if tag in w.name] or whls
+    for w in picked:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", str(w)])
+        if r.returncode == 0:
+            break
     from rdkit import Chem, RDLogger
     from rdkit.Chem import AllChem, MACCSkeys
     RDLogger.DisableLog("rdApp.*")
@@ -68,41 +72,47 @@ def load_dreams_state_dict(ckpt_path: Path) -> dict[str, torch.Tensor]:
     pm = types.ModuleType("safe_pickle")
     pm.Unpickler = _SafeUnpickler
     pm.load = lambda f, **kw: _SafeUnpickler(f).load()
+    pm.loads = pickle.loads
     pm.UnpicklingError = pickle.UnpicklingError
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False, pickle_module=pm)
-    raw_sd = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
-    return {k[len("model."):]: v for k, v in raw_sd.items() if k.startswith("model.")}
+    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False, pickle_module=pm)
+    raw_sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+    clean = {}
+    for k, v in raw_sd.items():
+        nk = k[len("backbone."):] if k.startswith("backbone.") else k
+        clean[nk] = v
+    return clean
 
 
 class PureFourier(nn.Module):
     def __init__(self, shape):
         super().__init__()
-        self.register_buffer("b", torch.zeros(shape))
+        self.b = nn.Parameter(torch.zeros(shape), requires_grad=False)
 
     def forward(self, x):
-        proj = 2.0 * math.pi * x * self.b
-        return torch.cat([torch.sin(proj), torch.cos(proj)], dim=-1)
+        z = 2.0 * math.pi * (x @ self.b)
+        return torch.cat((torch.cos(z), torch.sin(z)), dim=-1)
 
 
 class PureMLP(nn.Module):
     def __init__(self, sd: dict, prefix: str):
         super().__init__()
-        idxs = sorted({int(k.split(".")[2]) for k in sd if k.startswith(f"{prefix}.mlp.") and k.endswith(".weight")})
+        idxs = sorted({int(k.split(".")[2]) for k in sd if k.startswith(prefix + ".ff.") and k.endswith(".weight")})
+        max_idx = max(idxs)
         layers = []
         for idx in idxs:
-            w = sd[f"{prefix}.mlp.{idx}.weight"]
-            b = sd.get(f"{prefix}.mlp.{idx}.bias")
-            lin = nn.Linear(w.shape[1], w.shape[0], bias=(b is not None))
+            w = sd[f"{prefix}.ff.{idx}.weight"]
+            b_key = f"{prefix}.ff.{idx}.bias"
+            lin = nn.Linear(w.shape[1], w.shape[0], bias=(b_key in sd))
             layers.append((idx, lin))
-        max_idx = max(idxs)
-        mod_list = []
-        idx_map = dict(layers)
-        for i in range(max_idx + 1):
-            mod_list.append(idx_map[i] if i in idx_map else nn.ReLU())
-        self.mlp = nn.Sequential(*mod_list)
+        seq_list = [nn.Identity() for _ in range(max_idx + 2)]
+        for idx, lin in layers:
+            seq_list[idx] = lin
+            if idx + 1 < len(seq_list):
+                seq_list[idx + 1] = nn.ReLU()
+        self.ff = nn.Sequential(*seq_list)
 
     def forward(self, x):
-        return self.mlp(x)
+        return self.ff(x)
 
 
 class PureMHA(nn.Module):
