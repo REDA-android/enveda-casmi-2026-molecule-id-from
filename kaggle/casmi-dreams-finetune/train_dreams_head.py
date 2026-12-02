@@ -375,7 +375,9 @@ def main() -> None:
             opt.zero_grad()
             with torch.amp.autocast("cuda", enabled=torch.cuda.is_available()):
                 logits = head(bx)
-                loss = loss_fn(logits, by)
+                bce = loss_fn(logits, by)
+                cos_loss = 1.0 - F.cosine_similarity(torch.sigmoid(logits), by, dim=-1).mean()
+                loss = 0.5 * bce + 0.5 * cos_loss
             loss.backward()
             opt.step()
             tr_loss += float(loss.item()) * len(bx)
