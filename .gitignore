@@ -22,3 +22,21 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Model binaries and scratch logs
+catboost_info/
+kaggle_monitor.log
+*.ckpt
+*.pt
+*.bin
+*.cbm
+*.npz
+*.joblib
+models/chemberta2_bundle/
+models/dreams_bundle/
+models/dreams_head_v4_bundle/*.pt
+models/kaggle_bundle/*.txt
+models/kaggle_bundle/*.json
+models/phase1/
+models/phase2/
+models/phase2b/

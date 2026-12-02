@@ -1,0 +1,5 @@
+{
+  "best_val_fp_cos": 0.53224,
+  "n_molecules": 100000,
+  "epochs": 30
+}
