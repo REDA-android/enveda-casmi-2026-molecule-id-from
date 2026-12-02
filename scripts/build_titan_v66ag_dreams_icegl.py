@@ -124,6 +124,42 @@ def main() -> None:
         "6. Orthogonal DreaMS 201M Foundation Model Class-2 Reranker (gated `library_max < 0.90`)\n",
     ]
 
+    # 4b. Patch Cell 36 (ICE+GL) with Py3.13 wheel shim so cp312 rdkit wheel doesn't break ICEBERG/GLACIER on Py3.13
+    ice_src = "".join(nb["cells"][36]["source"])
+    ice_hook = "            _FW['site'] = os.path.exists(os.path.join(_FW_SITE, '.ice_site_ok'))"
+    assert ice_hook in ice_src, "Could not locate _FW['site'] hook in Cell 36"
+    py313_shim = """            # Py3.13 compatibility shim: install pure-Python ICE/GL wheels into _FW_SITE, skip cp312 rdkit wheel (RDKit 2026.03.3 is already installed)
+            if _sys.version_info[:2] != (3, 12):
+                import glob as _fw_glob, subprocess as _fw_sub
+                _wsrc = sorted(_fw_glob.glob(os.path.join(_ice_pkg, 'wheels', '*.whl.ice')) + _fw_glob.glob(os.path.join(_ice_pkg, 'wheels', '*.whl')))
+                _mark = os.path.join(_FW_SITE, '.ice_site_ok')
+                _want = '\\n'.join(os.path.basename(w) for w in _wsrc)
+                if _wsrc and not (os.path.exists(_mark) and open(_mark).read() == _want):
+                    _wd = os.path.join(_FW_SITE, '.wheels_py313')
+                    os.makedirs(_wd, exist_ok=True)
+                    _whls = []
+                    for _w in _wsrc:
+                        _bn = os.path.basename(_w)[:-4] if _w.endswith('.ice') else os.path.basename(_w)
+                        if 'cp312' in _bn.lower() and 'rdkit' in _bn.lower():
+                            continue
+                        _dst = os.path.join(_wd, _bn)
+                        _fw_shutil.copyfile(_w, _dst)
+                        _whls.append(_dst)
+                    if _whls:
+                        _rr = _fw_sub.run([_sys.executable, '-m', 'pip', 'install', '--no-index', '--no-deps', '--no-compile', '--disable-pip-version-check', '--upgrade', '--target', _FW_SITE] + _whls, stdout=_fw_sub.PIPE, stderr=_fw_sub.STDOUT, text=True)
+                        if _rr.returncode == 0:
+                            _fw_shutil.rmtree(_wd, ignore_errors=True)
+                            with open(_mark, 'w') as _mf:
+                                _mf.write(_want)
+                            print(f'[icegl2] Py3.13 wheel shim installed {len(_whls)} pure-Python wheels cleanly!', flush=True)
+                        else:
+                            print('[icegl2] Py3.13 wheel shim warning:', _rr.stdout[-400:], flush=True)
+            _FW['site'] = os.path.exists(os.path.join(_FW_SITE, '.ice_site_ok'))"""
+    ice_src = ice_src.replace(ice_hook, py313_shim, 1)
+    nb["cells"][36]["source"] = [line + "\n" for line in ice_src.splitlines()]
+    nb["cells"][36]["outputs"] = []
+    nb["cells"][36]["execution_count"] = None
+
     # 5. Insert NLC right before Cell 33 (after Cell 32 Analog Channel, before VT), and append DreaMS after Cell 36 (ICE+GL)
     cells = nb["cells"]
     new_cells = cells[:33] + [nlc_cell] + cells[33:] + [dreams_cell]
