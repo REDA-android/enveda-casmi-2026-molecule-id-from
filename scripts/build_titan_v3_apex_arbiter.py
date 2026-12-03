@@ -488,8 +488,29 @@ def main() -> None:
     print(f"[SHA256 SELF-TEST OK] Cell 6 + FROZEN_SHA256={new_frozen_sha[:12]} verified!")
     nb["cells"][6]["source"] = c6_src_new.splitlines(keepends=True)
 
+    # Upgrade base from 0.520 to 0.521 (`kozykappa/casmi26-0-521-isomer-fusion-as355-0-65`):
+    #   - Cell 33: NLC_ON = True -> NLC_ON = False (0.521 removes NLC drag while keeping cell count=39)
+    #   - Cell 37: ICEGL_GL_POLICY = 'H1N1' -> 'AS355' and [0.5, 0.5] -> [0.65, 0.65], preserving Py3.13 shim
+    c33_src = "".join(nb["cells"][33]["source"])
+    assert "NLC_ON = True" in c33_src, "Expected NLC_ON = True in Cell 33"
+    c33_src = c33_src.replace("NLC_ON = True", "NLC_ON = False", 1)
+    assert "NLC_ON = False" in c33_src
+    nb["cells"][33]["source"] = c33_src.splitlines(keepends=True)
+
+    c37_src = "".join(nb["cells"][37]["source"])
+    assert "ICEGL_GL_POLICY = 'H1N1'" in c37_src, "Expected ICEGL_GL_POLICY = 'H1N1' in Cell 37"
+    assert "[0.5, 0.5], top_n=25, min_covered=2" in c37_src, "Expected [0.5, 0.5] in Cell 37 rerank_multi"
+    assert ".ice_site_ok" in c37_src and "cp312" in c37_src, "Expected Py3.13 wheel shim in Cell 37"
+    c37_src = c37_src.replace("ICEGL_GL_POLICY = 'H1N1'", "ICEGL_GL_POLICY = 'AS355'", 1)
+    c37_src = c37_src.replace("[0.5, 0.5], top_n=25, min_covered=2", "[0.65, 0.65], top_n=25, min_covered=2", 1)
+    assert "ICEGL_GL_POLICY = 'AS355'" in c37_src
+    assert "[0.65, 0.65], top_n=25, min_covered=2" in c37_src
+    assert ".ice_site_ok" in c37_src and "cp312" in c37_src
+    nb["cells"][37]["source"] = c37_src.splitlines(keepends=True)
+    print("[0.521 BASE UPGRADE OK] Cell 33 (NLC_ON=False) + Cell 37 (AS355, [0.65, 0.65], Py3.13 shim preserved)!")
+
     nb["cells"][0]["source"] = [
-        "# CASMI26 TITAN v3 APEX-ARBITER v2 (0.520 Base + Fork-Deadlock-Free GPU Set-Transformer + Shift-Proof Spectral Arbiter + SDR)\n",
+        "# CASMI26 TITAN v3 APEX-ARBITER v2 (0.521 AS355 lam0.65 Base + Fork-Deadlock-Free GPU Set-Transformer + Shift-Proof Spectral Arbiter + SDR)\n",
         "Zero fork+OMP/PyTorch deadlock: forked workers stay 100% pure NumPy/RDKit; 5-fold Set-Transformer runs in parent process on GPU.\n",
     ]
     exp394 = json.loads(EXP394_NB.read_text())
