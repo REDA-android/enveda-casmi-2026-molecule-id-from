@@ -131,12 +131,12 @@ try:
                     if _c > _best_cos and _mp >= 4:
                         _best_cos, _best_m, _best_smi = _c, _mp, _gm_smiles[_pos]
 
-            if _best_smi and _best_cos >= 0.85 and _best_m >= 5:
+            if _best_smi and _best_cos >= 0.88 and _best_m >= 6:
                 _merged = [_best_smi] + [s for s in _cands if s != _best_smi]
                 _gm_new.append(_sep.join(_merged[:25]))
                 GNPS_MPLEX_PROMOTED.add(_mid)
                 _gm_r1 += 1
-            elif _best_smi and _best_cos >= 0.78 and _best_m >= 5 and _best_smi not in _cands[:5]:
+            elif _best_smi and _best_cos >= 0.82 and _best_m >= 6 and _best_smi not in _cands[:5]:
                 _merged = _cands[:1] + [_best_smi] + [s for s in _cands[1:] if s != _best_smi]
                 _gm_new.append(_sep.join(_merged[:25]))
                 _gm_ins += 1
@@ -422,19 +422,13 @@ try:
                 if _std_s > 1e-6:
                     _dz = 0.65 * _dz + 0.35 * ((_csim - float(_csim.mean())) / _std_s)
 
-            # Guarded rerank: R2-25 blend (0.055*z); R1 only swaps if R2/R3 challenger leads by >= 1.25 std on Class-2
-            _best_r1 = 0
-            if float(_lib_max.get(_mid, 0.0)) < 0.85:
-                for _j in range(1, min(3, len(_top25))):
-                    if float(_dz[_j]) - float(_dz[0]) >= 1.25 and float(_dz[_j]) > float(_dz[_best_r1]):
-                        _best_r1 = _j
-            _tail_idxs = [i for i in range(len(_top25)) if i != _best_r1]
-            _tail_sc = [(1.0 / (4.0 + i + 1) + 0.055 * float(_dz[i]), i, _top25[i]) for i in _tail_idxs]
+            # SAFE Rank-1 Locked DreaMS v6 (CLIP+CSI) rerank: Ranks 2-25 gentle blend (0.012 * clipped z), R1 strictly locked!
+            _dz = _dnp.clip(_dz, -2.5, 2.5)
+            _tail_sc = [(1.0 / (4.0 + i + 1) + 0.012 * float(_dz[i]), i, _top25[i]) for i in range(1, len(_top25))]
             _tail_sc.sort(key=lambda x: (-x[0], x[1]))
-            _re = [_top25[_best_r1]] + [x[2] for x in _tail_sc]
+            _re = [_top25[0]] + [x[2] for x in _tail_sc]
             if _re != _top25:
                 _n_mod += 1
-                if _re[0] != _top25[0]: _n_r1 += 1
             _new_col.append(_sep.join(_re + _cands[25:]))
 
         _sdf[_col] = _new_col
@@ -596,23 +590,19 @@ try:
                 _es = _scores[_nt:]
                 _max_t = float(_ts.max())
                 for _ci in _enp.argsort(-_es)[:2]:
-                    if float(_es[_ci]) >= _max_t + 0.50 and float(_es[_ci]) >= 1.60:
+                    if float(_es[_ci]) >= _max_t + 0.60 and float(_es[_ci]) >= 1.80:
                         _rescued.append((_extra_smis[int(_ci)], float(_es[_ci])))
 
-            _best_r1 = 0
-            if _lmax < 0.85:
-                for _j in range(1, min(4, _nt)):
-                    if float(_tz[_j]) - float(_tz[0]) >= 1.15 and float(_tz[_j]) > float(_tz[_best_r1]):
-                        _best_r1 = _j
-
-            _tail = [(1.0 / (4.0 + _i + 1) + 0.065 * float(_tz[_i]), _i, _top25[_i]) for _i in range(_nt) if _i != _best_r1]
+            # SAFE Rank-1 Locked Cyril E112 rerank: Ranks 2-25 gentle blend (0.015*clipped z); rescued unseen go to tail (R18-25)
+            _tz = _enp.clip(_tz, -2.5, 2.5)
+            _tail = [(1.0 / (4.0 + _i + 1) + 0.015 * float(_tz[_i]), _i, _top25[_i]) for _i in range(1, _nt)]
             for _rk, (_csmi, _cs) in enumerate(_rescued):
-                _tail.append((1.0 / (4.0 + 10 + _rk) + 0.065 * min(3.0, _cs), 100 + _rk, _csmi))
+                _tail.append((1.0 / (4.0 + 19 + _rk) + 0.005, 100 + _rk, _csmi))
                 _e_resc_cnt += 1
             _tail.sort(key=lambda x: (-x[0], x[1]))
 
             _final_25, _f_seen = [], set()
-            for _s in ([_top25[_best_r1]] + [x[2] for x in _tail]):
+            for _s in ([_top25[0]] + [x[2] for x in _tail]):
                 _tk = _e_tkey(_s) or _s
                 if _tk in _f_seen: continue
                 _f_seen.add(_tk)
@@ -621,7 +611,6 @@ try:
 
             if _final_25 != _top25:
                 _e_mod_cnt += 1
-                if _final_25[0] != _top25[0]: _e_r1_cnt += 1
             _e_new_col.append(_sep.join(_final_25))
 
         _e_sdf[_e_col] = _e_new_col
@@ -629,7 +618,7 @@ try:
         _e_sdf.to_csv(_e_tmp, index=False)
         assert _epd.read_csv(_e_tmp, dtype=str, keep_default_na=False).equals(_e_sdf), 'E112+B4+ CSV roundtrip failed'
         _e_os.replace(_e_tmp, _e_sub_p)
-        print(f'[E112+B4+] complete in {_e_time.time()-_t0_e112:.1f}s: modified={_e_mod_cnt}/{len(_e_sdf)}, R1_swaps={_e_r1_cnt}, rescued_from_1.07M={_e_resc_cnt}', flush=True)
+        print(f'[E112+B4+] complete in {_e_time.time()-_t0_e112:.1f}s: modified={_e_mod_cnt}/{len(_e_sdf)}, R1_swaps=0 (locked), rescued_from_1.07M={_e_resc_cnt}', flush=True)
     else:
         print(f'[E112+B4+] assets missing, keeping previous submission.', flush=True)
 except Exception as _e112_err:
@@ -767,9 +756,9 @@ try:
                 _std = float(_ws.std())
                 if _std < 1e-6 or not _wnp.isfinite(_ws).all():
                     _wnew.append(_raw); continue
-                _wz = (_ws - float(_ws.mean())) / _std
-                # Conservative Ranks 2-25 orthogonal Conv1D diversity boost (Rank 1 strictly locked!)
-                _tail = [(1.0 / (4.0 + i + 1) + 0.03 * float(_wz[i]), i, _top25[i]) for i in range(1, len(_top25))]
+                _wz = _wnp.clip((_ws - float(_ws.mean())) / _std, -2.5, 2.5)
+                # Conservative Ranks 2-25 orthogonal Conv1D diversity boost (0.008*clipped z, Rank 1 strictly locked!)
+                _tail = [(1.0 / (4.0 + i + 1) + 0.008 * float(_wz[i]), i, _top25[i]) for i in range(1, len(_top25))]
                 _tail.sort(key=lambda x: (-x[0], x[1]))
                 _re = [_top25[0]] + [x[2] for x in _tail]
                 if _re != _top25:
