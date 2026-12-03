@@ -34,8 +34,7 @@
     "redaelkrouchni2/casmi26-apex-v3-settransformer-arbiter"
   ],
   "kernel_sources": [
-    "popwenman/casmi26-scorer-train-v80",
-    "redaelkrouchni2/casmi26-scorer-train-v120-bigboom"
+    "popwenman/casmi26-scorer-train-v80"
   ],
   "competition_sources": [
     "enveda-CASMI26-molecule-id-mass-spectra"
