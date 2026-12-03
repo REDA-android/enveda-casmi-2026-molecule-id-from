@@ -40,3 +40,6 @@ models/kaggle_bundle/*.json
 models/phase1/
 models/phase2/
 models/phase2b/
+models/**/*.cbm
+models/**/*.txt
+models/**/xgb_fold*.json
