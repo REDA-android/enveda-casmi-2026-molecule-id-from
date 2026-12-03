@@ -322,10 +322,10 @@ def main() -> None:
     df_tr = df[~df["inchikey14"].astype(str).isin(val_iks)].copy()
 
     NP_LIBS = {"riken", "gnps", "massbank", "mona", "spectraverse", "msdial", "masaryk"}
-    df_tr["_is_np"] = df_tr["ingest_lib"].astype(str).isin(NP_LIBS).astype(np.int8)
+    df_tr["is_np"] = df_tr["ingest_lib"].astype(str).isin(NP_LIBS).astype(np.int8)
     bpi = pd.to_numeric(df_tr["base_peak_intensity"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
-    df_tr["_q"] = np.where(bpi > 0, np.clip(np.log1p(bpi) / 10.0, 0.5, 1.5), 1.0).astype(np.float32)
-    df_tr = df_tr.sort_values(["_is_np", "_q"], ascending=[False, False], kind="mergesort")
+    df_tr["qscore"] = np.where(bpi > 0, np.clip(np.log1p(bpi) / 10.0, 0.5, 1.5), 1.0).astype(np.float32)
+    df_tr = df_tr.sort_values(["is_np", "qscore"], ascending=[False, False], kind="mergesort")
     # 1 best spectrum per unique molecule for fast end-to-end transformer training (~275k spectra)
     df_tr = df_tr.groupby("inchikey14", sort=False).head(1).reset_index(drop=True)
     del df
@@ -351,7 +351,7 @@ def main() -> None:
                     mols[i, 4096 + b] = 1
             specs[i] = preprocess_spectrum(r.precursor_mz, r.ms2_mzs, r.ms2_normalized_intensities)
             if is_train:
-                ws[i] = (3.0 if int(r._is_np) == 1 else 1.0) * float(r._q)
+                ws[i] = (3.0 if int(r.is_np) == 1 else 1.0) * float(r.qscore)
             keep[i] = True
         return specs[keep], mols[keep], masses[keep], ws[keep]
 
