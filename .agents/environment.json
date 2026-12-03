@@ -1,0 +1,3 @@
+{
+  "install": "pip install -q --no-input kaggle pyarrow pandas numpy scipy scikit-learn lightgbm catboost xgboost optuna"
+}
