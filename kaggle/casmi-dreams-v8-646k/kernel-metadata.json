@@ -1,0 +1,27 @@
+{
+  "id": "redaelkrouchni2/casmi26-dreams-v8-646k",
+  "title": "CASMI26 DreaMS v8 646K",
+  "code_file": "train_dreams_v8_646k.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": [
+    "gpu",
+    "chemistry"
+  ],
+  "dataset_sources": [
+    "redaelkrouchni2/casmi26-dreams-pretrained",
+    "redaelkrouchni2/casmi26-dreams-v7-e2e-weights",
+    "aryanawasthiteykik/casmi26-gnps-community-cc0",
+    "navyadevadiga/casmi26-massbank-lib-own",
+    "metric/rdkit-2026-3-3-wheel"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "model_sources": []
+}
