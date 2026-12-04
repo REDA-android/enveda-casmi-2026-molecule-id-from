@@ -27,191 +27,81 @@ from build_titan_v6_ab import make_0521_base, unpack_cell6, repack_cell6
 from build_titan_v7_magma_plugins import MAGMA_RERANK_CELL, self_test_magma
 
 
-UPSTREAM_V8_DREAMS_SCORER = r'''
+DREAMS_V7_ARCH_CODE = DREAMS_V7_RERANK_CELL.split("def _apply_dreams_v7_csi_rerank")[0]
+
+UPSTREAM_V8_DREAMS_SCORER = DREAMS_V7_ARCH_CODE + r'''
 def _score_payloads_with_dreams_v7(payloads, W_D7=0.35):
     """Score non-pool Top-150 PubChem candidates per query on GPU using DreaMS v7-E2E (CSI + CLIP)."""
-    import glob as _d7g, math as _d7m, torch as _d7th, torch.nn as _d7nn, torch.nn.functional as _d7F
-    import pandas as _d7pd
+    try:
+        return _score_payloads_with_dreams_v7_inner(payloads, W_D7=W_D7)
+    except Exception as _d7_exc:
+        import traceback as _d7_tb
+        _d7_tb.print_exc()
+        print('[v8-upstream-d7] failed safely; using STF only:', repr(_d7_exc), flush=True)
+        return {}
+
+
+def _score_payloads_with_dreams_v7_inner(payloads, W_D7=0.35):
     from rdkit import Chem as _d7Chem, RDLogger as _d7RDL
     from rdkit.Chem import MACCSkeys as _d7MACCS, rdFingerprintGenerator as _d7FG
     _d7RDL.DisableLog('rdApp.*')
 
-    ckpt_hits = sorted(_d7g.glob('/kaggle/input/**/embedding_model.ckpt', recursive=True))
-    v7_hits = sorted(_d7g.glob('/kaggle/input/**/dreams_v7_e2e.pt', recursive=True))
-    test_hits = sorted([p for p in _d7g.glob('/kaggle/input/**/test.parquet', recursive=True) if 'sample_submission' not in p],
+    ckpt_hits = sorted(_d7_glob.glob('/kaggle/input/**/embedding_model.ckpt', recursive=True))
+    v7_hits = sorted(_d7_glob.glob('/kaggle/input/**/dreams_v7_e2e.pt', recursive=True))
+    test_hits = sorted([p for p in _d7_glob.glob('/kaggle/input/**/test.parquet', recursive=True) if 'sample_submission' not in p],
                        key=lambda p: ('mass-spectra' not in p.lower(), len(p)))
     if not (ckpt_hits and v7_hits and test_hits):
         print('[v8-upstream-d7] DreaMS v7-E2E weights or test.parquet not found; using STF only.', flush=True)
         return {}
 
-    t0 = time.time()
-    # Reuse D7 architectures cleanly
-    class _V8D7Att(_d7nn.Module):
-        def __init__(self, d=1024, h=8, ff_d=5, drop=0.1):
-            super().__init__()
-            self.d, self.h, self.dh = d, h, d // h
-            self.to_q = _d7nn.Linear(d, d, bias=False)
-            self.to_k = _d7nn.Linear(d, d, bias=False)
-            self.to_v = _d7nn.Linear(d, d, bias=False)
-            self.to_out = _d7nn.Linear(d, d)
-            self.drop = _d7nn.Dropout(drop)
-            self.ff = _d7nn.Sequential(_d7nn.Linear(ff_d, h), _d7nn.ReLU(), _d7nn.Linear(h, h))
-        def forward(self, x, pad_mask=None, g_dists=None):
-            b, s, _ = x.shape
-            q = self.to_q(x).view(b, s, self.h, self.dh).transpose(1, 2)
-            k = self.to_k(x).view(b, s, self.h, self.dh).transpose(1, 2)
-            v = self.to_v(x).view(b, s, self.h, self.dh).transpose(1, 2)
-            sc = _d7th.matmul(q, k.transpose(-1, -2)) * (self.dh ** -0.5)
-            if g_dists is not None:
-                sc = sc + self.ff(g_dists).permute(0, 3, 1, 2)
-            if pad_mask is not None:
-                sc = sc.masked_fill(pad_mask.view(b, 1, 1, s), -1e4)
-            att = self.drop(_d7F.softmax(sc, dim=-1))
-            out = _d7th.matmul(att, v).transpose(1, 2).contiguous().view(b, s, self.d)
-            return self.to_out(out)
-
-    class _V8D7FF(_d7nn.Module):
-        def __init__(self, d=1024, mult=4, drop=0.1):
-            super().__init__()
-            self.net = _d7nn.Sequential(_d7nn.Linear(d, d*mult), _d7nn.GELU(), _d7nn.Dropout(drop), _d7nn.Linear(d*mult, d))
-        def forward(self, x): return self.net(x)
-
-    class _V8D7Backbone(_d7nn.Module):
-        def __init__(self, sd):
-            super().__init__()
-            self.d_spec, self.d_prec, self.d = 512, 512, 1024
-            self.n_layers = sum(1 for k in sd if k.startswith('transformer_encoder.atts.') and k.endswith('.to_q.weight'))
-            self.pre_norm = any(k.endswith('scales.0.weight') and 'transformer_encoder' in k for k in sd)
-            self.spec_lin = _d7nn.Linear(1, self.d_spec)
-            self.prec_lin = _d7nn.Linear(1, self.d_prec)
-            self.fourier_freqs = _d7nn.Parameter(_d7th.zeros(256))
-            self.fourier_bias = _d7nn.Parameter(_d7th.zeros(256))
-            self.prec_freqs = _d7nn.Parameter(_d7th.zeros(256))
-            self.prec_bias = _d7nn.Parameter(_d7th.zeros(256))
-            self.atts = _d7nn.ModuleList([_V8D7Att(self.d, 8, 5) for _ in range(self.n_layers)])
-            self.ffs = _d7nn.ModuleList([_V8D7FF(self.d, 4) for _ in range(self.n_layers)])
-            n_sc = 2 * self.n_layers + (1 if self.pre_norm else 0)
-            self.scales = _d7nn.ModuleList([_d7nn.LayerNorm(self.d) for _ in range(n_sc)])
-            msd = {}
-            for k, v in sd.items():
-                if k.startswith('transformer_encoder.'): msd[k[len('transformer_encoder.'):]] = v
-                elif k.startswith('spec_embedder.'):
-                    if 'fourier' in k: msd['fourier_' + ('freqs' if 'freqs' in k else 'bias')] = v
-                    elif 'lin.' in k: msd['spec_lin.' + k.split('.')[-1]] = v
-                elif k.startswith('prec_embedder.'):
-                    if 'fourier' in k: msd['prec_' + ('freqs' if 'freqs' in k else 'bias')] = v
-                    elif 'lin.' in k: msd['prec_lin.' + k.split('.')[-1]] = v
-            self.load_state_dict(msd, strict=False)
-        def _fenc(self, x, freqs, bias):
-            ang = 2 * _d7m.pi * x.unsqueeze(-1) * freqs + bias
-            return _d7th.cat([_d7th.cos(ang), _d7th.sin(ang)], dim=-1)
-        def forward(self, spec):
-            mzs, ints = spec[:, :, 0], spec[:, :, 1]
-            pad_mask = (mzs == 0)
-            f_feats = _d7th.zeros((spec.shape[0], spec.shape[1], 5), device=spec.device, dtype=spec.dtype)
-            s_mz = self._fenc(mzs[:, 1:], self.fourier_freqs, self.fourier_bias)
-            s_in = self.spec_lin(ints[:, 1:].unsqueeze(-1))
-            s_emb = _d7th.cat([s_mz, s_in], dim=-1)
-            p_mz = self._fenc(mzs[:, :1], self.prec_freqs, self.prec_bias)
-            p_in = self.prec_lin(ints[:, :1].unsqueeze(-1))
-            p_emb = _d7th.cat([p_mz, p_in], dim=-1)
-            x = _d7th.cat([p_emb, s_emb], dim=1)
-            g_dists = (f_feats.unsqueeze(2) - f_feats.unsqueeze(1))
-            for i in range(self.n_layers):
-                res = x
-                xin = self.scales[2*i](x) if self.pre_norm else x
-                x = res + self.atts[i](xin, pad_mask, g_dists)
-                if not self.pre_norm: x = self.scales[2*i](x)
-                res = x
-                xin = self.scales[2*i+1](x) if self.pre_norm else x
-                x = res + self.ffs[i](xin)
-                if not self.pre_norm: x = self.scales[2*i+1](x)
-            if self.pre_norm: x = self.scales[-1](x)
-            return _d7F.normalize(x[:, 0, :], dim=-1)
-
-    class _V8D7Dual(_d7nn.Module):
-        def __init__(self, in_dim=1024, mol_dim=4263, hidden_dim=1536, embed_dim=512):
-            super().__init__()
-            self.spec_in = _d7nn.Sequential(_d7nn.Linear(in_dim, hidden_dim), _d7nn.LayerNorm(hidden_dim), _d7nn.GELU(), _d7nn.Dropout(0.15))
-            self.spec_res = _d7nn.Sequential(
-                _d7nn.Linear(hidden_dim, hidden_dim), _d7nn.LayerNorm(hidden_dim), _d7nn.GELU(), _d7nn.Dropout(0.15),
-                _d7nn.Linear(hidden_dim, hidden_dim), _d7nn.LayerNorm(hidden_dim),
-            )
-            self.fp_head = _d7nn.Linear(hidden_dim, 4096)
-            self.spec_clip = _d7nn.Linear(hidden_dim, embed_dim)
-            self.mol_enc = _d7nn.Sequential(
-                _d7nn.Linear(mol_dim, 1024), _d7nn.LayerNorm(1024), _d7nn.GELU(), _d7nn.Dropout(0.15),
-                _d7nn.Linear(1024, 512), _d7nn.LayerNorm(512), _d7nn.GELU(), _d7nn.Linear(512, embed_dim),
-            )
-            self.logit_scale = _d7nn.Parameter(_d7th.tensor(_d7m.log(1.0 / 0.07)))
-        def encode_spec(self, x):
-            h = self.spec_in(x); h = h + self.spec_res(h)
-            return self.fp_head(h), _d7F.normalize(self.spec_clip(h), dim=-1)
-        def encode_mol(self, m):
-            return _d7F.normalize(self.mol_enc(m), dim=-1)
-
-    dev = _d7th.device('cuda' if _d7th.cuda.is_available() else 'cpu')
-    raw_ck = _d7th.load(ckpt_hits[0], map_location='cpu', weights_only=False)
+    t0 = _d7_time.time()
+    dev = _d7_th.device('cuda' if _d7_th.cuda.is_available() else 'cpu')
+    raw_ck = _d7_th.load(ckpt_hits[0], map_location='cpu', weights_only=False)
     sd = raw_ck['state_dict'] if isinstance(raw_ck, dict) and 'state_dict' in raw_ck else raw_ck
     sd = {k.replace('model.', ''): v for k, v in sd.items()}
-    backbone = _V8D7Backbone(sd)
-    v7 = _d7th.load(v7_hits[0], map_location='cpu', weights_only=False)
+    backbone = _D7Backbone(sd)
+    v7 = _d7_th.load(v7_hits[0], map_location='cpu', weights_only=False)
     backbone.load_state_dict(v7['backbone_unfrozen_sd'], strict=False)
     backbone = backbone.to(dev).eval()
-    head = _V8D7Dual().to(dev)
+    head = _D7DualEncoder().to(dev)
     head.load_state_dict(v7['head_sd'], strict=True)
     head.eval()
-    pi = np.clip(v7['fp_bit_prior'].numpy().astype(np.float64), 1e-4, 1.0 - 1e-4)
-    log_pi = np.log(pi); log_1mpi = np.log(1.0 - pi)
+    pi = _d7_np.clip(v7['fp_bit_prior'].numpy().astype(_d7_np.float64), 1e-4, 1.0 - 1e-4)
+    log_pi = _d7_np.log(pi); log_1mpi = _d7_np.log(1.0 - pi)
 
-    te = _d7pd.read_parquet(test_hits[0], columns=['molecule_id', 'base_peak_intensity', 'precursor_mz', 'ms2_mzs', 'ms2_normalized_intensities'])
+    te = _d7_pd.read_parquet(test_hits[0], columns=['molecule_id', 'base_peak_intensity', 'precursor_mz', 'ms2_mzs', 'ms2_normalized_intensities'])
     te['molecule_id'] = te['molecule_id'].astype(str)
-    te['bpi'] = _d7pd.to_numeric(te['base_peak_intensity'], errors='coerce').fillna(0.0)
+    te['bpi'] = _d7_pd.to_numeric(te['base_peak_intensity'], errors='coerce').fillna(0.0)
     te = te[te['molecule_id'].isin(set(payloads.keys()))].sort_values(['molecule_id', 'bpi'], ascending=[True, False], kind='mergesort')
-
-    def _pp_spec(prec_mz, mzs, ints, max_peaks=64):
-        arr = np.zeros((max_peaks + 1, 2), dtype=np.float32)
-        arr[0, 0] = min(float(prec_mz), 1000.0); arr[0, 1] = 1.1
-        if mzs is None or len(mzs) == 0: return arr
-        m = np.asarray(mzs, dtype=np.float32); it = np.asarray(ints, dtype=np.float32)
-        v = (m > 0) & (m <= 1000.0) & (it > 0)
-        m, it = m[v], it[v]
-        if len(m) == 0: return arr
-        if len(m) > max_peaks:
-            top = np.argpartition(-it, max_peaks)[:max_peaks]
-            m, it = m[top], it[top]
-        o = np.argsort(m); m, it = m[o], it[o]
-        mx = it.max()
-        if mx > 0: it = it / mx
-        arr[1:1+len(m), 0] = m; arr[1:1+len(m), 1] = it
-        return arr
 
     spec_arrs, spec_mids = [], []
     for mid_s, grp in te.groupby('molecule_id', sort=False):
         for _, row in grp.head(2).iterrows():
-            spec_arrs.append(_pp_spec(row['precursor_mz'], row['ms2_mzs'], row['ms2_normalized_intensities']))
+            spec_arrs.append(_d7_preprocess_spec(row['precursor_mz'], row['ms2_mzs'], row['ms2_normalized_intensities']))
             spec_mids.append(mid_s)
 
     q_fp_logits, q_clip = {}, {}
     if spec_arrs:
-        sp_np = np.stack(spec_arrs, axis=0)
+        sp_np = _d7_np.stack(spec_arrs, axis=0)
         all_fp, all_cl = [], []
-        with _d7th.no_grad():
+        with _d7_th.no_grad():
             for i in range(0, len(sp_np), 64):
-                bt = _d7th.from_numpy(sp_np[i:i+64]).to(dev)
+                bt = _d7_th.from_numpy(sp_np[i:i+64]).to(dev)
                 emb = backbone(bt)
                 fp_l, cl_e = head.encode_spec(emb)
                 all_fp.append(fp_l.cpu().numpy())
                 all_cl.append(cl_e.cpu().numpy())
-        fp_cat = np.concatenate(all_fp, axis=0); cl_cat = np.concatenate(all_cl, axis=0)
+        fp_cat = _d7_np.concatenate(all_fp, axis=0); cl_cat = _d7_np.concatenate(all_cl, axis=0)
         from collections import defaultdict as _d7dd
-        acc_fp, acc_cl, cnt = _d7dd(lambda: np.zeros(4096, np.float64)), _d7dd(lambda: np.zeros(512, np.float64)), _d7dd(int)
+        acc_fp = _d7dd(lambda: _d7_np.zeros(4096, _d7_np.float64))
+        acc_cl = _d7dd(lambda: _d7_np.zeros(512, _d7_np.float64))
+        cnt = _d7dd(int)
         for mid_s, fp_v, cl_v in zip(spec_mids, fp_cat, cl_cat):
             acc_fp[mid_s] += fp_v; acc_cl[mid_s] += cl_v; cnt[mid_s] += 1
         for mid_s in cnt:
             q_fp_logits[mid_s] = acc_fp[mid_s] / cnt[mid_s]
             v_cl = acc_cl[mid_s] / cnt[mid_s]
-            q_clip[mid_s] = v_cl / (np.linalg.norm(v_cl) + 1e-12)
+            q_clip[mid_s] = v_cl / (_d7_np.linalg.norm(v_cl) + 1e-12)
 
     uniq_smis = set()
     for mid_s, pl in payloads.items():
@@ -223,56 +113,56 @@ def _score_payloads_with_dreams_v7(payloads, W_D7=0.35):
     mgen = _d7FG.GetMorganGenerator(radius=2, fpSize=4096)
     smi_fp4096, smi_clip = {}, {}
     if uniq_smis:
-        feats = np.zeros((len(uniq_smis), 4263), dtype=np.float32)
+        feats = _d7_np.zeros((len(uniq_smis), 4263), dtype=_d7_np.float32)
         valid_idx = []
         for idx_s, sm in enumerate(uniq_smis):
             mol = _d7Chem.MolFromSmiles(sm)
             if mol is None: continue
-            feats[idx_s, :4096] = mgen.GetFingerprintAsNumPy(mol).astype(np.float32)
-            feats[idx_s, 4096:] = np.asarray(_d7MACCS.GenMACCSKeys(mol), dtype=np.float32)
+            feats[idx_s, :4096] = mgen.GetFingerprintAsNumPy(mol).astype(_d7_np.float32)
+            feats[idx_s, 4096:] = _d7_np.asarray(_d7MACCS.GenMACCSKeys(mol), dtype=_d7_np.float32)
             valid_idx.append(idx_s)
         if valid_idx:
-            v_arr = np.asarray(valid_idx, dtype=np.int64)
+            v_arr = _d7_np.asarray(valid_idx, dtype=_d7_np.int64)
             v_feats = feats[v_arr]
             embs = []
-            with _d7th.no_grad():
+            with _d7_th.no_grad():
                 for i in range(0, len(v_feats), 512):
-                    embs.append(head.encode_mol(_d7th.from_numpy(v_feats[i:i+512]).to(dev)).cpu().numpy())
-            emb_cat = np.concatenate(embs, axis=0)
+                    embs.append(head.encode_mol(_d7_th.from_numpy(v_feats[i:i+512]).to(dev)).cpu().numpy())
+            emb_cat = _d7_np.concatenate(embs, axis=0)
             for pos_k, idx_s in enumerate(valid_idx):
                 sm = uniq_smis[idx_s]
-                smi_fp4096[sm] = v_feats[pos_k, :4096].astype(np.float64)
-                smi_clip[sm] = emb_cat[pos_k].astype(np.float64)
+                smi_fp4096[sm] = v_feats[pos_k, :4096].astype(_d7_np.float64)
+                smi_clip[sm] = emb_cat[pos_k].astype(_d7_np.float64)
 
     d7_scores_by_mid = {}
     for mid_s, pl in payloads.items():
         if not pl or mid_s not in q_fp_logits:
             continue
-        p_q = 1.0 / (1.0 + np.exp(-np.clip(q_fp_logits[mid_s], -20.0, 20.0)))
-        p_q = np.clip(p_q, 1e-4, 1.0 - 1e-4)
-        log_pq = np.log(p_q); log_1mpq = np.log(1.0 - p_q)
+        p_q = 1.0 / (1.0 + _d7_np.exp(-_d7_np.clip(q_fp_logits[mid_s], -20.0, 20.0)))
+        p_q = _d7_np.clip(p_q, 1e-4, 1.0 - 1e-4)
+        log_pq = _d7_np.log(p_q); log_1mpq = _d7_np.log(1.0 - p_q)
         w1 = log_pq - log_pi; w0 = log_1mpq - log_1mpi
         cl_q = q_clip[mid_s]
         n_c = len(pl['smis'])
-        csi_arr = np.zeros(n_c, dtype=np.float64)
-        clip_arr = np.zeros(n_c, dtype=np.float64)
-        valid_mask = np.zeros(n_c, dtype=bool)
+        csi_arr = _d7_np.zeros(n_c, dtype=_d7_np.float64)
+        clip_arr = _d7_np.zeros(n_c, dtype=_d7_np.float64)
+        valid_mask = _d7_np.zeros(n_c, dtype=bool)
         for j, sm in enumerate(pl['smis']):
             if sm in smi_fp4096:
                 fp = smi_fp4096[sm]
-                csi_arr[j] = float(np.dot(fp, w1) + np.dot(1.0 - fp, w0))
-                clip_arr[j] = float(np.dot(smi_clip[sm], cl_q))
+                csi_arr[j] = float(_d7_np.dot(fp, w1) + _d7_np.dot(1.0 - fp, w0))
+                clip_arr[j] = float(_d7_np.dot(smi_clip[sm], cl_q))
                 valid_mask[j] = True
         if int(valid_mask.sum()) >= 3:
             def _zs(a):
                 sub = a[valid_mask]
-                sd = float(np.std(sub))
-                if sd < 1e-9: return np.zeros_like(a)
-                out = (a - float(np.mean(sub))) / sd
+                sd_v = float(_d7_np.std(sub))
+                if sd_v < 1e-9: return _d7_np.zeros_like(a)
+                out = (a - float(_d7_np.mean(sub))) / sd_v
                 out[~valid_mask] = 0.0
-                return np.clip(out, -3.5, 3.5)
+                return _d7_np.clip(out, -3.5, 3.5)
             d7_scores_by_mid[mid_s] = W_D7 * (0.70 * _zs(csi_arr) + 0.30 * _zs(clip_arr))
-    print(f'[v8-upstream-d7] Scored {len(d7_scores_by_mid)} queries ({len(uniq_smis)} unique SMILES) on GPU in {time.time()-t0:.1f}s', flush=True)
+    print(f'[v8-upstream-d7] Scored {len(d7_scores_by_mid)} queries ({len(uniq_smis)} unique SMILES) on GPU in {_d7_time.time()-t0:.1f}s', flush=True)
     return d7_scores_by_mid
 '''
 
@@ -502,9 +392,17 @@ def self_test_dreams_v7_weights() -> None:
     if not v7_path.is_file():
         print("[DreaMS v7-E2E SELF-TEST SKIP] local weights not in /tmp/out_dreams_v7")
         return
+    ns = {}
+    exec(DREAMS_V7_ARCH_CODE, ns)
     ck = torch.load(v7_path, map_location="cpu", weights_only=False)
     assert "head_sd" in ck and "backbone_unfrozen_sd" in ck and "fp_bit_prior" in ck
-    print(f"[DreaMS v7-E2E SELF-TEST OK] verified keys ({len(ck['head_sd'])} head tensors, {len(ck['backbone_unfrozen_sd'])} backbone tensors)")
+    head = ns["_D7DualEncoder"]()
+    head.load_state_dict(ck["head_sd"], strict=True)
+    head.eval()
+    fp_l, cl_e = head.encode_spec(torch.randn(2, 1024))
+    m_e = head.encode_mol(torch.randn(2, 4263))
+    assert fp_l.shape == (2, 4096) and cl_e.shape == (2, 512) and m_e.shape == (2, 512)
+    print(f"[DreaMS v7-E2E SELF-TEST OK] strict=True + forward pass OK ({len(ck['head_sd'])} head tensors, {len(ck['backbone_unfrozen_sd'])} backbone tensors)")
 
 
 def main() -> None:
