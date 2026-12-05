@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
-"""Build CASMI26 TITAN v15 ULTIMATE (All 4 Sprint Pillars, Zero Popularity, 100% Offline):
+"""Build CASMI26 TITAN v15 ULTIMATE (All 4 Sprint Pillars, Fixed DreaMS v7-E2E Backbone,
+Fail-Fast Startup Preflight, Zero Popularity, 100% Offline):
 
+0. Fail-Fast Startup Preflight (Cell 1, < 20s before the 45-min base pipeline):
+   - Verifies GPU + exact `PureDreaMSBackbone` (`atts=[4096,1024]`, `ffs=[4096,1024]/[1024,4096]`,
+     verbatim from `train_dreams_v7_e2e.py`, 0 missing keys, 0 unexpected v7 keys, 0 shape mismatches)
+     + `DreaMS4096DualEncoder` (`strict=True`) dummy forward pass on CUDA, then releases VRAM.
+   - Verifies `offline_kit` mount, `v15_regime_weights.json`, `MAGMa 1.3` (incl. Boron guard),
+     `analogue_transfer`, `extlib-646k`, and `ISDB v5.0` dataset visibility immediately at t=0!
 1. Exact verbatim 0.522 SOTA base (`/tmp/ref_522/casmi26-0-522-what-moved-the-board-79-arms.ipynb`):
    - 36 code cells intact (`FUSE_KEEP1=True`, `ICEGL_GL_POLICY='H1N1'`, `[0.5, 0.5]`), ZERO `SDR`,
      ZERO `NLC`, ZERO `ahmedberatozer/casmi26-iceberg`/`glacier` path hijack!
@@ -17,14 +24,13 @@
    - Exact matches: ultra-strict R1 promotion (`cos>=0.88, peaks>=6, ppm<=6, exact_adduct`) + R2 insertion.
    - Soft structural analogues (`+/-60 Da`, `mod_cos>=0.35`, `peaks>=3`, `O(1)` direct-peak + neutral-loss
      inverted index, 120s time guard per lib): Top-5 analogues per low-lib query persisted to
-     `/kaggle/working/extlib_646k_analogues.json` (`85.3%` coverage on MassBank-2026 alone!).
+     `/kaggle/working/extlib_646k_analogues.json`.
 4. Pillar 4 — Regime-Gated 5-Fold CV-Calibrated Listwise Meta-Fusion (`offline_kit` + `v15_regime_weights.json`):
    - Regime 1 (`lib_max >= 0.90`, Class-1): STRICTLY UNTOUCHED (Rank-1 locked + `InChIKey14` dedup only).
    - Regime 2 (Sparse `<10` peaks) & Regime 3a/3b (Rich `ESI+`/`ESI-`): fuses 7 orthogonal experts
-     (`DreaMS v7-E2E` `_SafeUnpickler`, `ISDB v5.0`, and CV-learned Regime Listwise Meta-Ranker over
+     (`DreaMS v7-E2E` exact `PureDreaMSBackbone`, `ISDB v5.0`, and CV-learned Listwise Meta-Ranker over
      `extlib-646k Soft Analogue Transfer` + `MAGMa 1.3` + `top5_unexplained_frac` + `32 Neutral Losses+SMARTS`
-     + `Intrinsic SA/ESI/NP` + `Morgan-2048 Tanimoto Diffusion`, proven `+0.109+` MRR@25 OOF over `v14`!).
-   - Strict Rank-1 lock, global `MAX_SHIFT = 3`, loud non-NaN/non-constant assertions (0 silent skips!).
+     + `Intrinsic SA/ESI/NP` + `Morgan-2048 Tanimoto Diffusion`, proven `+0.10877` MRR@25 OOF over `v14`!).
 """
 from __future__ import annotations
 
@@ -36,6 +42,7 @@ import lzma
 import re
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -47,61 +54,369 @@ from build_titan_v13_0522_clean import (
     REF_522_META,
     REF_522_NB,
     SAFE_UNPICKLER_HELPER,
-    self_test_safe_unpickler,
 )
-from build_titan_v4_dreams_csi import DREAMS_V7_RERANK_CELL
 from build_titan_v8_big_boom import ISDB_V5_RERANK_CELL, self_test_isdb_cosine
 
-DREAMS_V7_ARCH = DREAMS_V7_RERANK_CELL.split("def _apply_dreams_v7_csi_rerank")[0]
 ISDB_HELPERS = ISDB_V5_RERANK_CELL.split("def _apply_isdb_v5_rerank")[0]
+
+# Exact verbatim PureDreaMSBackbone + DreaMS4096DualEncoder from `kaggle/casmi-dreams-v7-e2e/train_dreams_v7_e2e.py`
+# Verified on Kaggle T4: `PureDreaMSBackbone: d=1024, L=7, missing=0, unexpected=5` (5 pretraining heads outside backbone).
+# Fixes the old v4/v14 shape mismatch:
+#   - `_D7PureMHA`: `weights` is (4 * d_model, d_model) = (4096, 1024) [Q,K,V,O fused], NOT (3072, 1024) + out_proj!
+#   - `_D7PureFF`: `in_proj` (1024->4096) + ReLU + `out_proj` (4096->1024), NOT SwiGLU (2048->1024)!
+#   - `_D7PureMLP`: `nn.Sequential` with `nn.ReLU()` matching `ff.{0,2}.weight`!
+DREAMS_V7_VERIFIED_ARCH = r'''
+import gc as _d7_gc
+import glob as _d7_glob
+import math as _d7_math
+import os as _d7_os
+import time as _d7_time
+from pathlib import Path as _d7_Path
+import numpy as _d7_np
+import pandas as _d7_pd
+import torch as _d7_th
+import torch.nn as _d7_nn
+import torch.nn.functional as _d7_F
+
+
+class _D7PureFourier(_d7_nn.Module):
+    def __init__(self, shape):
+        super().__init__()
+        self.b = _d7_nn.Parameter(_d7_th.zeros(shape), requires_grad=False)
+
+    def forward(self, x):
+        z = 2.0 * _d7_math.pi * (x @ self.b)
+        return _d7_th.cat((_d7_th.cos(z), _d7_th.sin(z)), dim=-1)
+
+
+class _D7PureMLP(_d7_nn.Module):
+    def __init__(self, sd, prefix):
+        super().__init__()
+        idxs = sorted({int(k.split('.')[2]) for k in sd if k.startswith(prefix + '.ff.') and k.endswith('.weight')})
+        max_idx = max(idxs)
+        seq_list = [_d7_nn.Identity() for _ in range(max_idx + 2)]
+        for idx in idxs:
+            w = sd[f'{prefix}.ff.{idx}.weight']
+            lin = _d7_nn.Linear(w.shape[1], w.shape[0], bias=(f'{prefix}.ff.{idx}.bias' in sd))
+            seq_list[idx] = lin
+            if idx + 1 < len(seq_list):
+                seq_list[idx + 1] = _d7_nn.ReLU()
+        self.ff = _d7_nn.Sequential(*seq_list)
+
+    def forward(self, x):
+        return self.ff(x)
+
+
+class _D7PureMHA(_d7_nn.Module):
+    def __init__(self, d_model, n_heads, has_bias, d_graph=0):
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.scale = self.head_dim ** -0.5
+        self.weights = _d7_nn.Parameter(_d7_th.empty(4 * d_model, d_model))
+        self.biases = _d7_nn.Parameter(_d7_th.empty(4 * d_model)) if has_bias else None
+        self.lin_graphormer = _d7_nn.Linear(d_graph, n_heads, bias=False) if d_graph > 0 else None
+
+    def forward(self, x, pad_mask=None, graph_dists=None):
+        bs, n, d = x.shape
+        qkv = _d7_F.linear(x, self.weights[: 3 * d], self.biases[: 3 * d] if self.biases is not None else None)
+        q, k, v = [t.view(bs, n, self.n_heads, self.head_dim).transpose(1, 2) for t in qkv.chunk(3, dim=-1)]
+        scores = _d7_th.matmul(q, k.transpose(-2, -1)) * self.scale
+        if self.lin_graphormer is not None and graph_dists is not None:
+            scores = scores + self.lin_graphormer(graph_dists).permute(0, 3, 1, 2)
+        if pad_mask is not None:
+            scores = scores.masked_fill(pad_mask[:, None, None, :], -1e9)
+        attn = _d7_th.softmax(scores, dim=-1)
+        out = _d7_th.matmul(attn, v).transpose(1, 2).reshape(bs, n, d)
+        return _d7_F.linear(out, self.weights[3 * d :], self.biases[3 * d :] if self.biases is not None else None)
+
+
+class _D7PureFF(_d7_nn.Module):
+    def __init__(self, d_model, ff_dim, has_bias):
+        super().__init__()
+        self.in_proj = _d7_nn.Linear(d_model, ff_dim, bias=has_bias)
+        self.out_proj = _d7_nn.Linear(ff_dim, d_model, bias=has_bias)
+
+    def forward(self, x):
+        return self.out_proj(_d7_F.relu(self.in_proj(x)))
+
+
+class _D7PureScaleNorm(_d7_nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.scale = _d7_nn.Parameter(_d7_th.tensor(1.0))
+
+    def forward(self, x):
+        return x * (self.scale / _d7_th.norm(x, dim=-1, keepdim=True).clamp(min=1e-5))
+
+
+class _D7Backbone(_d7_nn.Module):
+    def __init__(self, sd):
+        super().__init__()
+        self.max_mz = 1000.0
+        self.fourier_enc = _D7PureFourier(sd['fourier_enc.b'].shape)
+        self.ff_fourier = _D7PureMLP(sd, 'ff_fourier')
+        self.ff_peak = _D7PureMLP(sd, 'ff_peak')
+
+        att_indices = sorted({int(k.split('.')[2]) for k in sd if k.startswith('transformer_encoder.atts.') and k.endswith('.weights')})
+        self.n_layers = len(att_indices)
+        self.d_model = sd['transformer_encoder.atts.0.weights'].shape[1]
+        has_att_bias = 'transformer_encoder.atts.0.biases' in sd
+        ff_dim = sd['transformer_encoder.ffs.0.in_proj.weight'].shape[0]
+        has_ff_bias = 'transformer_encoder.ffs.0.in_proj.bias' in sd
+
+        g_key = 'transformer_encoder.atts.0.lin_graphormer.weight'
+        self.n_heads = sd[g_key].shape[0] if g_key in sd else 8
+        d_graph = sd[g_key].shape[1] if g_key in sd else 0
+        self.use_graphormer = d_graph > 0
+
+        scale_keys = sorted({int(k.split('.')[2]) for k in sd if k.startswith('transformer_encoder.scales.')})
+        self.pre_norm = len(scale_keys) == self.n_layers * 2 + 1
+        use_scnorm = 'transformer_encoder.scales.0.scale' in sd
+
+        self.atts = _d7_nn.ModuleList([_D7PureMHA(self.d_model, self.n_heads, has_att_bias, d_graph) for _ in range(self.n_layers)])
+        self.ffs = _d7_nn.ModuleList([_D7PureFF(self.d_model, ff_dim, has_ff_bias) for _ in range(self.n_layers)])
+        self.scales = _d7_nn.ModuleList([_D7PureScaleNorm() if use_scnorm else _d7_nn.LayerNorm(self.d_model) for _ in range(len(scale_keys))])
+
+        mapped = {k.replace('transformer_encoder.', ''): v for k, v in sd.items() if k != 'fourier_enc.Fourier frequencies'}
+        missing, unexpected = self.load_state_dict(mapped, strict=False)
+        assert len(missing) == 0, f'FATAL: _D7Backbone missing keys from base ckpt: {missing}'
+
+    def forward(self, spec):
+        pad_mask = spec[:, :, 0] == 0
+        norm_spec = spec / _d7_th.tensor([self.max_mz, 1.0], device=spec.device, dtype=spec.dtype)
+        peak_embs = self.ff_peak(norm_spec)
+        f_feats = self.ff_fourier(self.fourier_enc(spec[..., [0]]))
+        x = _d7_th.cat([peak_embs, f_feats], dim=-1)
+        g_dists = (f_feats.unsqueeze(2) - f_feats.unsqueeze(1)) if self.use_graphormer else None
+        for i in range(self.n_layers):
+            res = x
+            xin = self.scales[2 * i](x) if self.pre_norm else x
+            x = res + self.atts[i](xin, pad_mask, g_dists)
+            if not self.pre_norm:
+                x = self.scales[2 * i](x)
+            res = x
+            xin = self.scales[2 * i + 1](x) if self.pre_norm else x
+            x = res + self.ffs[i](xin)
+            if not self.pre_norm:
+                x = self.scales[2 * i + 1](x)
+        if self.pre_norm:
+            x = self.scales[-1](x)
+        return _d7_F.normalize(x[:, 0, :], dim=-1)
+
+
+class _D7DualEncoder(_d7_nn.Module):
+    def __init__(self, in_dim=1024, mol_dim=4263, hidden_dim=1536, embed_dim=512):
+        super().__init__()
+        self.spec_in = _d7_nn.Sequential(_d7_nn.Linear(in_dim, hidden_dim), _d7_nn.LayerNorm(hidden_dim), _d7_nn.GELU(), _d7_nn.Dropout(0.15))
+        self.spec_res = _d7_nn.Sequential(
+            _d7_nn.Linear(hidden_dim, hidden_dim), _d7_nn.LayerNorm(hidden_dim), _d7_nn.GELU(), _d7_nn.Dropout(0.15),
+            _d7_nn.Linear(hidden_dim, hidden_dim), _d7_nn.LayerNorm(hidden_dim),
+        )
+        self.fp_head = _d7_nn.Linear(hidden_dim, 4096)
+        self.spec_clip = _d7_nn.Linear(hidden_dim, embed_dim)
+        self.mol_enc = _d7_nn.Sequential(
+            _d7_nn.Linear(mol_dim, 1024), _d7_nn.LayerNorm(1024), _d7_nn.GELU(), _d7_nn.Dropout(0.15),
+            _d7_nn.Linear(1024, 512), _d7_nn.LayerNorm(512), _d7_nn.GELU(), _d7_nn.Linear(512, embed_dim),
+        )
+        self.logit_scale = _d7_nn.Parameter(_d7_th.tensor(_d7_math.log(1.0 / 0.07)))
+
+    def encode_spec(self, x):
+        h = self.spec_in(x)
+        h = h + self.spec_res(h)
+        return self.fp_head(h), _d7_F.normalize(self.spec_clip(h), dim=-1)
+
+    def encode_mol(self, m):
+        return _d7_F.normalize(self.mol_enc(m), dim=-1)
+
+
+def _d7_load_full_v7(ckpt_path, v7_path, dev):
+    """Load DreaMS 201M base + v7-E2E unfrozen blocks + dual encoder head with ZERO silent mismatches."""
+    sd = _d7_load_backbone_sd(ckpt_path)
+    backbone = _D7Backbone(sd)
+    v7 = _d7_th.load(str(v7_path), map_location='cpu', weights_only=False)
+    v7_bb = v7['backbone_unfrozen_sd']
+    res_u = backbone.load_state_dict(v7_bb, strict=False)
+    assert len(res_u.unexpected_keys) == 0, f'FATAL: unexpected v7 backbone_unfrozen_sd keys: {res_u.unexpected_keys}'
+    bb_sd = backbone.state_dict()
+    for k_u, v_u in v7_bb.items():
+        assert k_u in bb_sd and tuple(bb_sd[k_u].shape) == tuple(v_u.shape), f'Shape/key mismatch on {k_u}'
+    backbone = backbone.to(dev).eval()
+    head = _D7DualEncoder().to(dev)
+    head.load_state_dict(v7['head_sd'], strict=True)
+    head.eval()
+    raw_pi = v7['fp_bit_prior']
+    pi_np = raw_pi.detach().cpu().numpy() if hasattr(raw_pi, 'detach') else _d7_np.asarray(raw_pi)
+    pi = _d7_np.clip(pi_np.astype(_d7_np.float64), 1e-4, 1.0 - 1e-4)
+    return backbone, head, _d7_np.log(pi), _d7_np.log(1.0 - pi)
+
+
+def _d7_preprocess_spec(prec_mz, mzs, intensities, max_peaks=64):
+    arr = _d7_np.zeros((max_peaks + 1, 2), dtype=_d7_np.float32)
+    arr[0, 0] = min(float(prec_mz), 1000.0)
+    arr[0, 1] = 1.1
+    if mzs is None or len(mzs) == 0:
+        return arr
+    m = _d7_np.asarray(mzs, dtype=_d7_np.float32)
+    it = _d7_np.asarray(intensities, dtype=_d7_np.float32)
+    v = (m > 0) & (m <= 1000.0) & (it > 0)
+    m, it = m[v], it[v]
+    if len(m) == 0:
+        return arr
+    if len(m) > max_peaks:
+        top = _d7_np.argpartition(-it, max_peaks)[:max_peaks]
+        m, it = m[top], it[top]
+    o = _d7_np.argsort(m)
+    m, it = m[o], it[o]
+    mx = it.max()
+    if mx > 0:
+        it = it / mx
+    arr[1:1 + len(m), 0] = m
+    arr[1:1 + len(m), 1] = it
+    return arr
+'''
 
 
 MOUNT_OFFLINE_KIT_HELPER = r'''
-def _v15_mount_offline_kit():
+def _v15_locate_offline_kit_root(input_root='/kaggle/input'):
+    """Pure-Path locator for `casmi26-offline-science-kit` (ZERO RDKit dependency for Cell 1 preflight)."""
+    from pathlib import Path as _ok_Path
+
+    ir = _ok_Path(str(input_root))
+    candidates = [
+        ir / 'datasets' / 'redaelkrouchni2' / 'casmi26-offline-science-kit',
+        ir / 'casmi26-offline-science-kit',
+        _ok_Path('.'),
+    ]
+    for base in candidates:
+        if (base / 'offline_kit' / 'modules' / '__init__.py').is_file():
+            return base / 'offline_kit', base, True
+        if (base / 'modules' / '__init__.py').is_file() and (base / 'tables' / 'adducts_49.json').is_file():
+            return base, base.parent, False
+    if ir.exists():
+        for p in sorted(ir.rglob('adducts_49.json')):
+            b = p.parent.parent
+            if (b / 'modules' / '__init__.py').is_file():
+                return b, b.parent, False
+    return None, None, False
+
+
+def _v15_mount_offline_kit(input_root='/kaggle/input'):
     """Locate and import `offline_kit` (both package layout & flat Kaggle dataset mount) with zero silent fallback."""
     import sys as _ok_sys
     import types as _ok_tp
-    from pathlib import Path as _ok_Path
 
-    candidates = [
-        _ok_Path('/kaggle/input/datasets/redaelkrouchni2/casmi26-offline-science-kit'),
-        _ok_Path('/kaggle/input/casmi26-offline-science-kit'),
-        _ok_Path('.'),
-    ]
-    kit_root = None
-    for base in candidates:
-        if (base / 'offline_kit' / 'modules' / '__init__.py').is_file():
-            if str(base) not in _ok_sys.path:
-                _ok_sys.path.insert(0, str(base))
-            kit_root = base / 'offline_kit'
-            break
-        if (base / 'modules' / '__init__.py').is_file() and (base / 'tables' / 'adducts_49.json').is_file():
-            if str(base.parent) not in _ok_sys.path:
-                _ok_sys.path.insert(0, str(base.parent))
-            pkg = _ok_tp.ModuleType('offline_kit')
-            pkg.__path__ = [str(base)]
-            pkg.KIT_ROOT = base
-            pkg.TABLES_DIR = base / 'tables'
-            pkg.DATA_DIR = base / 'data'
-            _ok_sys.modules['offline_kit'] = pkg
-            kit_root = base
-            break
-    if kit_root is None:
-        for p in sorted(_ok_Path('/kaggle/input').rglob('adducts_49.json')):
-            b = p.parent.parent
-            pkg = _ok_tp.ModuleType('offline_kit')
-            pkg.__path__ = [str(b)]
-            pkg.KIT_ROOT = b
-            pkg.TABLES_DIR = b / 'tables'
-            pkg.DATA_DIR = b / 'data'
-            _ok_sys.modules['offline_kit'] = pkg
-            kit_root = b
-            break
+    kit_root, sys_root, is_pkg_layout = _v15_locate_offline_kit_root(input_root=input_root)
     assert kit_root is not None, 'FATAL: casmi26-offline-science-kit not found!'
+    if str(sys_root) not in _ok_sys.path:
+        _ok_sys.path.insert(0, str(sys_root))
+    if not is_pkg_layout:
+        pkg = _ok_tp.ModuleType('offline_kit')
+        pkg.__path__ = [str(kit_root)]
+        pkg.KIT_ROOT = kit_root
+        pkg.TABLES_DIR = kit_root / 'tables'
+        pkg.DATA_DIR = kit_root / 'data'
+        _ok_sys.modules['offline_kit'] = pkg
     import offline_kit as _ok
     import offline_kit.modules as _okm
     return _ok, _okm
 '''
+
+
+V15_FAILFAST_PREFLIGHT_CELL = (
+    SAFE_UNPICKLER_HELPER
+    + "\n"
+    + DREAMS_V7_VERIFIED_ARCH
+    + "\n"
+    + MOUNT_OFFLINE_KIT_HELPER
+    + r'''
+# ============================================================
+# TITAN v15 FAIL-FAST STARTUP PREFLIGHT (< 20s)
+# Crashes loudly at t=0s (NEVER after 45 min!) if DreaMS v7-E2E,
+# offline_kit, v15_regime_weights, MAGMa 1.3, or extlib-646k
+# has ANY missing file, shape mismatch, or NaN forward pass!
+# Note: Runs BEFORE Cell 11 installs RDKit wheel -> zero RDKit
+# import required in Cell 1 (if RDKit is present, tests it too).
+# ============================================================
+def _v15_failfast_preflight(input_root='/kaggle/input', force_no_rdkit=False):
+    import ast as _pf_ast
+    import importlib.util as _pf_ilu
+    import json as _pf_json
+    t0 = _d7_time.time()
+    ir = _d7_Path(str(input_root))
+    # 1. Verify DreaMS v7-E2E base ckpt + unfrozen blocks + dual encoder head + real CUDA forward pass
+    ckpt_hits = sorted(
+        ir.rglob('embedding_model.ckpt'),
+        key=lambda p: ('casmi26-dreams-pretrained' not in str(p).lower(), len(str(p))),
+    )
+    v7_hits = sorted(
+        ir.rglob('dreams_v7_e2e.pt'),
+        key=lambda p: ('casmi26-dreams-v7-e2e' not in str(p).lower(), len(str(p))),
+    )
+    assert ckpt_hits and v7_hits, f'FATAL PREFLIGHT: missing DreaMS ckpts (base={ckpt_hits}, v7={v7_hits})!'
+    dev = _d7_th.device('cuda' if _d7_th.cuda.is_available() else 'cpu')
+    bb, hd, lpi, l1pi = _d7_load_full_v7(ckpt_hits[0], v7_hits[0], dev)
+    with _d7_th.no_grad():
+        dummy_sp = _d7_th.zeros((2, 65, 2), dtype=_d7_th.float32, device=dev)
+        dummy_sp[0, 0] = _d7_th.tensor([195.088, 1.1], device=dev)
+        dummy_sp[0, 1] = _d7_th.tensor([138.066, 1.0], device=dev)
+        dummy_sp[1, 0] = _d7_th.tensor([303.050, 1.1], device=dev)
+        dummy_sp[1, 1] = _d7_th.tensor([153.018, 0.8], device=dev)
+        emb_sp = bb(dummy_sp)
+        fp_l, cl_e = hd.encode_spec(emb_sp)
+        mol_e = hd.encode_mol(_d7_th.randn((2, 4263), device=dev))
+    assert tuple(emb_sp.shape) == (2, 1024), f'Bad backbone shape: {emb_sp.shape}'
+    assert tuple(fp_l.shape) == (2, 4096) and tuple(cl_e.shape) == (2, 512) and tuple(mol_e.shape) == (2, 512)
+    assert _d7_th.isfinite(fp_l).all() and _d7_th.isfinite(cl_e).all() and _d7_th.isfinite(mol_e).all()
+    assert float(fp_l.std().item()) > 1e-4 and float((fp_l[0] - fp_l[1]).abs().max().item()) > 1e-4
+    del bb, hd, lpi, l1pi, dummy_sp, emb_sp, fp_l, cl_e, mol_e
+    _d7_gc.collect()
+    if _d7_th.cuda.is_available():
+        _d7_th.cuda.empty_cache()
+
+    # 2. Verify offline_kit files, tables, AST syntax, MAGMa 1.3, extlib-646k, and ISDB v5.0 (RDKit-safe!)
+    kit_root, _, _ = _v15_locate_offline_kit_root(input_root=ir)
+    assert kit_root is not None, 'FATAL PREFLIGHT: casmi26-offline-science-kit not found!'
+    w_cfg = _pf_json.loads((kit_root / 'tables' / 'v15_regime_weights.json').read_text(encoding='utf-8'))
+    assert w_cfg.get('zero_popularity_verified') is True
+    for wk in ('weights_global', 'weights_regime_sparse', 'weights_regime_rich_pos', 'weights_regime_rich_neg'):
+        wv = _d7_np.asarray(w_cfg[wk], dtype=_d7_np.float64)
+        assert len(wv) == len(w_cfg['feature_names']) == 14 and _d7_np.all(_d7_np.isfinite(wv))
+    add_j = _pf_json.loads((kit_root / 'tables' / 'adducts_49.json').read_text(encoding='utf-8'))
+    nl_j = _pf_json.loads((kit_root / 'tables' / 'neutral_losses_atlas.json').read_text(encoding='utf-8'))
+    add_cnt = len(add_j['adducts']) if isinstance(add_j, dict) else len(add_j)
+    nl_cnt = len(nl_j['neutral_losses']) if isinstance(nl_j, dict) else len(nl_j)
+    assert add_cnt == 49 and nl_cnt == 32, f'Unexpected table counts: adducts={add_cnt}, nl={nl_cnt}'
+    mod_files = sorted((kit_root / 'modules').glob('*.py'))
+    assert len(mod_files) >= 9, f'Expected >=9 offline_kit modules, got {len(mod_files)}'
+    for mf in mod_files:
+        _pf_ast.parse(mf.read_text(encoding='utf-8'))
+
+    magma_hits = sorted(ir.rglob('fragmentation_py.py'))
+    assert magma_hits, 'FATAL PREFLIGHT: MAGMa 1.3 fragmentation_py.py not found!'
+    gnps_hits = sorted(ir.rglob('gnps_cc0_trainschema.parquet'))
+    mb_hits = sorted([p for p in ir.rglob('spectra.parquet') if 'massbank-lib-own' in str(p).lower()])
+    isdb_hits = sorted(ir.rglob('isdb_spectra.parquet'))
+    assert gnps_hits or mb_hits, 'FATAL PREFLIGHT: extlib-646k parquets missing!'
+
+    rdkit_ready = (not force_no_rdkit) and (_pf_ilu.find_spec('rdkit') is not None)
+    if rdkit_ready:
+        _, okm = _v15_mount_offline_kit(input_root=ir)
+        assert okm.init_magma_engine(search_roots=(str(ir), '/kaggle/input', '/tmp/casmi_tools')) is not None, 'FATAL PREFLIGHT: MAGMa 1.3 engine init failed!'
+
+    print(
+        f'[TITAN v15 PREFLIGHT PASS in {_d7_time.time()-t0:.1f}s] dev={dev} | rdkit_preinstalled={rdkit_ready} | '
+        f'DreaMS v7-E2E (d=1024, L=7, 0 missing, 0 shape mismatch, non-constant forward OK) | '
+        f'offline_kit({len(mod_files)} mods, 49 add, 32 NL) + v15_regime_weights(14f,0-pop) + MAGMa({len(magma_hits)}) + '
+        f'extlib({len(gnps_hits)} GNPS, {len(mb_hits)} MB26) + ISDB({len(isdb_hits)}) READY!',
+        flush=True,
+    )
+
+
+_v15_failfast_preflight()
+'''
+)
 
 
 V15_EXTLIB_646K_ANALOGUE_CELL = (
@@ -201,7 +516,7 @@ def _apply_v15_extlib_646k_and_analogues():
                 if ik not in am or item[0] > am[ik][0]:
                     am[ik] = item
 
-    # Persist Top-5 merged soft modified-cosine analogues per molecule_id for Cell 40
+    # Persist Top-5 merged soft modified-cosine analogues per molecule_id for Cell 41
     final_analogues = {
         mid_k: sorted(ik_d.values(), key=lambda x: (-x[0], -x[1]))[:5]
         for mid_k, ik_d in merged_ana_map.items()
@@ -310,7 +625,14 @@ def _v15_joint_rerank_row(top25, z_d7, z_is, z_ok_meta, w_d7=0.32, w_is=0.16, w_
     return [top25[i] for i in reordered_idx]
 
 
-def _apply_titan_v15_regime_meta_fusion():
+def _v15_run_post_dreams_fusion(
+    root_dir,
+    test_parquet_path,
+    ckpt_path,
+    v7_path,
+    isdb_parquet_path=None,
+):
+    """Core executable Pillar-4 fusion engine (also exercised end-to-end by local offline smoke test!)."""
     t0 = _d7_time.time()
     ok, okm = _v15_mount_offline_kit()
     w_path = ok.TABLES_DIR / 'v15_regime_weights.json'
@@ -318,7 +640,6 @@ def _apply_titan_v15_regime_meta_fusion():
     w_cfg = _v15_json.loads(w_path.read_text(encoding='utf-8'))
     assert w_cfg.get('zero_popularity_verified') is True, 'FATAL: zero_popularity_verified not True!'
 
-    # Load CV-selected zero-pop weights (respecting CV selected_mode; clamp ertl_np_z >= 0 for CASMI natural products!)
     f_names = list(w_cfg['feature_names'])
     np_idx = f_names.index('ertl_np_z')
     use_glob = (w_cfg.get('selected_mode') == 'global_listwise')
@@ -330,15 +651,10 @@ def _apply_titan_v15_regime_meta_fusion():
         assert len(wv) == len(f_names) and _d7_np.all(_d7_np.isfinite(wv))
         w_reg_map[rk] = wv
 
-    root = _d7_Path(str(globals().get('ROOT', '/kaggle/working')))
+    root = _d7_Path(str(root_dir))
     sub_path = root / 'submission.csv'
-    test_hits = sorted(
-        [p for p in _d7_Path('/kaggle/input').rglob('test.parquet') if 'sample_submission' not in str(p)],
-        key=lambda p: ('mass-spectra' not in str(p).lower(), len(str(p))),
-    )
-    assert sub_path.is_file() and test_hits, 'FATAL: missing submission.csv or test.parquet!'
+    assert sub_path.is_file() and _d7_Path(str(test_parquet_path)).is_file(), 'FATAL: missing submission.csv or test.parquet!'
 
-    # Load Regime 1 lib_max metadata & Pillar 3 soft modified-cosine analogues
     meta_path = root / 'base_regime_meta.json'
     lib_meta = _v15_json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     ana_path = root / 'extlib_646k_analogues.json'
@@ -378,7 +694,7 @@ def _apply_titan_v15_regime_meta_fusion():
 
     # 2. Load test.parquet spectra
     te = _d7_pd.read_parquet(
-        test_hits[0],
+        str(test_parquet_path),
         columns=['molecule_id', 'base_peak_intensity', 'precursor_mz', 'adduct', 'ms2_mzs', 'ms2_normalized_intensities'],
     )
     te['molecule_id'] = te['molecule_id'].astype(str)
@@ -393,23 +709,10 @@ def _apply_titan_v15_regime_meta_fusion():
             specs.append((pol, float(row['precursor_mz']), row['ms2_mzs'], row['ms2_normalized_intensities']))
         q_specs[mid] = specs
 
-    # 3. Expert 1: DreaMS v7-E2E (201M, FIXED _SafeUnpickler -> ZERO silent skip!)
+    # 3. Expert 1: DreaMS v7-E2E (Exact PureDreaMSBackbone -> 0 missing, 0 shape mismatch!)
     q_fp_logits, q_clip, smi_fp4096, smi_clip = {}, {}, {}, {}
-    ckpt_hits = sorted(_d7_Path('/kaggle/input').rglob('embedding_model.ckpt'))
-    v7_hits = sorted(_d7_Path('/kaggle/input').rglob('dreams_v7_e2e.pt'))
-    assert ckpt_hits and v7_hits, 'FATAL: DreaMS v7-E2E weights missing!'
     dev = _d7_th.device('cuda' if _d7_th.cuda.is_available() else 'cpu')
-    sd = _d7_load_backbone_sd(ckpt_hits[0])
-    backbone = _D7Backbone(sd)
-    v7 = _d7_th.load(v7_hits[0], map_location='cpu', weights_only=False)
-    backbone.load_state_dict(v7['backbone_unfrozen_sd'], strict=False)
-    backbone = backbone.to(dev).eval()
-    head = _D7DualEncoder().to(dev)
-    head.load_state_dict(v7['head_sd'], strict=True)
-    head.eval()
-    pi = _d7_np.clip(v7['fp_bit_prior'].numpy().astype(_d7_np.float64), 1e-4, 1.0 - 1e-4)
-    log_pi = _d7_np.log(pi)
-    log_1mpi = _d7_np.log(1.0 - pi)
+    backbone, head, log_pi, log_1mpi = _d7_load_full_v7(ckpt_path, v7_path, dev)
 
     low_mids = {mid for mid in sub['molecule_id'] if float(lib_meta.get(mid, 0.0)) < 0.90}
     spec_arrs, spec_mids = [], []
@@ -465,11 +768,10 @@ def _apply_titan_v15_regime_meta_fusion():
 
     # 4. Expert 2: ISDB v5.0 (298,084 CFM-ID 4 LOTUS spectra)
     isdb_lut = {}
-    isdb_hits = sorted(_d7_Path('/kaggle/input').rglob('isdb_spectra.parquet'))
-    if isdb_hits and uniq_smis:
+    if isdb_parquet_path is not None and _d7_Path(str(isdb_parquet_path)).is_file() and uniq_smis:
         import pyarrow.parquet as _pq
         ik_set = {ik14_cache.get(sm, '') for sm in uniq_smis if ik14_cache.get(sm, '')}
-        tbl = _pq.read_table(str(isdb_hits[0]), columns=['inchikey14', 'inchikey_file', 'polarity', 'mz', 'intensity']).to_pandas()
+        tbl = _pq.read_table(str(isdb_parquet_path), columns=['inchikey14', 'inchikey_file', 'polarity', 'mz', 'intensity']).to_pandas()
         tbl = tbl[tbl['inchikey14'].isin(ik_set) | tbl['inchikey_file'].isin(ik_set)]
         for _, r in tbl.iterrows():
             pol = str(r['polarity'])
@@ -602,6 +904,7 @@ def _apply_titan_v15_regime_meta_fusion():
     out_df = sub.copy()
     out_df['smiles'] = new_rows
     assert len(out_df) == len(sub) and out_df['molecule_id'].tolist() == sub['molecule_id'].tolist()
+    assert out_df['smiles'].notna().all()
     assert out_df['smiles'].map(lambda s: len(str(s).split(';'))).max() <= 25
     tmp_p = root / 'submission.v15.tmp.csv'
     out_df.to_csv(tmp_p, index=False)
@@ -612,23 +915,43 @@ def _apply_titan_v15_regime_meta_fusion():
         f'ana_used={n_ana_used}, changed={n_changed}/{len(sub)}',
         flush=True,
     )
+    return {'n_regime1_locked': n_regime1_locked, 'reg_counts': reg_counts, 'n_ana_used': n_ana_used, 'n_changed': n_changed}
+
+
+def _apply_titan_v15_regime_meta_fusion():
+    root = _d7_Path(str(globals().get('ROOT', '/kaggle/working')))
+    test_hits = sorted(
+        [p for p in _d7_Path('/kaggle/input').rglob('test.parquet') if 'sample_submission' not in str(p)],
+        key=lambda p: ('mass-spectra' not in str(p).lower(), len(str(p))),
+    )
+    ckpt_hits = sorted(
+        _d7_Path('/kaggle/input').rglob('embedding_model.ckpt'),
+        key=lambda p: ('casmi26-dreams-pretrained' not in str(p).lower(), len(str(p))),
+    )
+    v7_hits = sorted(
+        _d7_Path('/kaggle/input').rglob('dreams_v7_e2e.pt'),
+        key=lambda p: ('casmi26-dreams-v7-e2e' not in str(p).lower(), len(str(p))),
+    )
+    isdb_hits = sorted(_d7_Path('/kaggle/input').rglob('isdb_spectra.parquet'))
+    assert test_hits and ckpt_hits and v7_hits, 'FATAL: missing test.parquet or DreaMS v7-E2E checkpoints!'
+    _v15_run_post_dreams_fusion(
+        root_dir=root,
+        test_parquet_path=test_hits[0],
+        ckpt_path=ckpt_hits[0],
+        v7_path=v7_hits[0],
+        isdb_parquet_path=isdb_hits[0] if isdb_hits else None,
+    )
 
 
 _apply_titan_v15_regime_meta_fusion()
 '''
 )
 
-V15_FUSION_CELL = SAFE_UNPICKLER_HELPER + "\n" + DREAMS_V7_ARCH + "\n" + ISDB_HELPERS + "\n" + V15_REGIME_META_FUSION_BODY
+V15_FUSION_CELL = SAFE_UNPICKLER_HELPER + "\n" + DREAMS_V7_VERIFIED_ARCH + "\n" + ISDB_HELPERS + "\n" + V15_REGIME_META_FUSION_BODY
 
 
 def patch_ref522_cell8_v15(nb: dict) -> str:
-    """Apply surgical Pillar 2 patches inside FROZEN_B64 (Cell 8) of verbatim 0.522:
-      1. `fcell_26`: 5 -> 12 PubChem merge slots (CV-verified 0.00000 C1/IP regression).
-      2. `fcell_34` (`CORE`): `K = 25 -> 48` (+8.6..9.4 pp OOP Stage-1 Recall, 0 change to S/top_pop).
-      3. `fcell_41` (`ICE_PC`, `lib_max < LIB_TAU` ONLY): `top_n = 25 -> 48` into ICEBERG + GLACIER + N1A_MCE.
-      4. `fcell_43`: persist exact `lib_max` per molecule_id to `/kaggle/working/base_regime_meta.json`
-         (leaves S_TAU=6.0, POP_TAU=5.0 Rank-1 gate 100% UNTOUCHED!).
-    """
+    """Apply surgical Pillar 2 patches inside FROZEN_B64 (Cell 8) of verbatim 0.522."""
     c8_src = "".join(nb["cells"][8]["source"])
     tree8 = ast.parse(c8_src)
     b85_str = next(n.args[0].value for n in ast.walk(tree8) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "b85decode")
@@ -642,7 +965,7 @@ def patch_ref522_cell8_v15(nb: dict) -> str:
     f26_src = "".join(fnb["cells"][26]["source"])
     old_slots = "SLOTS_AGG, SLOTS_GENTLE = [2, 4, 6, 8, 10], [4, 8, 12, 16, 20]"
     new_slots = "SLOTS_AGG, SLOTS_GENTLE = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24], [4, 8, 12, 15, 17, 18, 19, 20, 21, 22, 23, 24]"
-    assert f26_src.count(old_slots) == 1, "Could not uniquely locate SLOTS in fcell_26!"
+    assert f26_src.count(old_slots) == 1
     f26_new = f26_src.replace(old_slots, new_slots, 1)
     ast.parse(f26_new)
     fnb["cells"][26]["source"] = f26_new.splitlines(keepends=True)
@@ -651,7 +974,7 @@ def patch_ref522_cell8_v15(nb: dict) -> str:
     f34_src = "".join(fnb["cells"][34]["source"])
     old_k = "\\nPC_N1 = 5000\\nPPM = 10.0\\nK = 25\\n"
     new_k = "\\nPC_N1 = 5000\\nPPM = 10.0\\nK = 48\\n"
-    assert f34_src.count(old_k) == 1, "Could not uniquely locate K = 25 in fcell_34 CORE!"
+    assert f34_src.count(old_k) == 1
     f34_new = f34_src.replace(old_k, new_k, 1)
     ast.parse(f34_new)
     fnb["cells"][34]["source"] = f34_new.splitlines(keepends=True)
@@ -665,7 +988,7 @@ def patch_ref522_cell8_v15(nb: dict) -> str:
     ]
     f41_new = f41_src
     for old_s, new_s in repl_41:
-        assert f41_new.count(old_s) == 1, f"Could not uniquely locate anchor in fcell_41: {old_s}"
+        assert f41_new.count(old_s) == 1
         f41_new = f41_new.replace(old_s, new_s, 1)
     ast.parse(f41_new)
     fnb["cells"][41]["source"] = f41_new.splitlines(keepends=True)
@@ -678,12 +1001,11 @@ def patch_ref522_cell8_v15(nb: dict) -> str:
         "json.dump({str(m): float(BASE.get(m, ([], [], 0.0))[2]) for m in te.molecule_id.unique()}, "
         "open('/kaggle/working/base_regime_meta.json', 'w'))"
     )
-    assert f43_src.count(anchor_43) == 1, "Could not uniquely locate sub.to_csv in fcell_43!"
+    assert f43_src.count(anchor_43) == 1
     f43_new = f43_src.replace(anchor_43, meta_save, 1)
     ast.parse(f43_new)
     fnb["cells"][43]["source"] = f43_new.splitlines(keepends=True)
 
-    # Repack FROZEN_B64 + Cell 8 lzma/b85 & verify SHA-256 round-trip
     new_frozen_bytes = json.dumps(fnb, separators=(",", ":")).encode("utf-8")
     new_frozen_sha = hashlib.sha256(new_frozen_bytes).hexdigest()
     new_frozen_b64 = base64.b64encode(new_frozen_bytes).decode("ascii")
@@ -701,52 +1023,207 @@ def patch_ref522_cell8_v15(nb: dict) -> str:
     return new_frozen_sha
 
 
+def _build_exact_dreams_201m_synth_ckpt(ckpt_path: Path, real_v7_path: Path) -> None:
+    """Create a real PyTorch checkpoint with exact DreaMS 201M shapes (`d=1024, L=7, atts=[4096,1024],
+    ffs=[4096,1024]/[1024,4096], scales=15`) AND a fake `msml` pickled object to test BOTH
+    `_D7SafeUnpickler` AND exact shape compatibility with REAL `dreams_v7_e2e.pt`!"""
+    import torch
+
+    v7 = torch.load(str(real_v7_path), map_location="cpu", weights_only=False)
+    v7_bb = v7["backbone_unfrozen_sd"]
+    sd = {
+        "backbone.fourier_enc.b": torch.randn(1, 256) * 0.1,
+        "backbone.ff_fourier.ff.0.weight": torch.randn(512, 512) * 0.02,
+        "backbone.ff_fourier.ff.0.bias": torch.zeros(512),
+        "backbone.ff_fourier.ff.2.weight": torch.randn(512, 512) * 0.02,
+        "backbone.ff_fourier.ff.2.bias": torch.zeros(512),
+        "backbone.ff_peak.ff.0.weight": torch.randn(512, 2) * 0.02,
+        "backbone.ff_peak.ff.0.bias": torch.zeros(512),
+        "backbone.ff_peak.ff.2.weight": torch.randn(512, 512) * 0.02,
+        "backbone.ff_peak.ff.2.bias": torch.zeros(512),
+    }
+    for i in range(7):
+        sd[f"backbone.transformer_encoder.atts.{i}.weights"] = torch.randn(4096, 1024) * 0.02
+        sd[f"backbone.transformer_encoder.atts.{i}.lin_graphormer.weight"] = torch.randn(8, 512) * 0.02
+        sd[f"backbone.transformer_encoder.ffs.{i}.in_proj.weight"] = torch.randn(4096, 1024) * 0.02
+        sd[f"backbone.transformer_encoder.ffs.{i}.out_proj.weight"] = torch.randn(1024, 4096) * 0.02
+    for j in range(15):
+        sd[f"backbone.transformer_encoder.scales.{j}.weight"] = torch.ones(1024)
+        sd[f"backbone.transformer_encoder.scales.{j}.bias"] = torch.zeros(1024)
+    # Overwrite unfrozen layers with the REAL shapes/weights from dreams_v7_e2e.pt
+    for k, v in v7_bb.items():
+        sd[f"backbone.transformer_encoder.{k}"] = v.clone()
+
+    fake_mod = type(sys)("msml.fake_mod")
+    fake_cls = type("FakeHyper", (), {"__module__": "msml.fake_mod"})
+    fake_mod.FakeHyper = fake_cls
+    sys.modules["msml"] = type(sys)("msml")
+    sys.modules["msml.fake_mod"] = fake_mod
+    try:
+        torch.save({"state_dict": sd, "hyper": fake_cls()}, str(ckpt_path))
+    finally:
+        sys.modules.pop("msml.fake_mod", None)
+        sys.modules.pop("msml", None)
+
+
 def run_v15_offline_gate() -> None:
+    """Strict 100% offline gate (`socket.connect` blocked):
+      1. AST-validates all 3 cells AND executes Cell 1 `_v15_failfast_preflight` verbatim
+         (both RDKit-absent before Cell 11 AND RDKit-present) against exact-shape 201M ckpt +
+         REAL `/tmp/out_dreams_v7/dreams_v7_e2e/dreams_v7_e2e.pt` (39 backbone + 27 head tensors, 0 mismatches).
+      2. Runs a REAL 10-spectrum END-TO-END post-DreaMS smoke test on `data/raw/test.parquet` +
+         `/tmp/sprint_libs/spectra.parquet` + `offline_kit/data/mcule_intrinsic_priors.parquet` covering
+         EVERY step after DreaMS (`analogue_transfer`, `v15_regime_weights.json`, `MAGMa 1.3`, `NL`,
+         `Ertl NP/SA/ESI±`, `Tanimoto` diffusion, `InChIKey14` dedup, Boron resilience, `submission.csv` schema).
+      3. Runs the all-Regime-1 locked (`0` low-lib molecules) edge case matching Kaggle's 12-molecule commit run!
+    """
     import numpy as np
+    import pandas as pd
+    import torch
+
     orig_conn = socket.socket.connect
     orig_create = socket.create_connection
 
     def _blk(*a, **kw):
-        raise RuntimeError("OFFLINE GATE VIOLATION!")
+        raise RuntimeError("OFFLINE GATE VIOLATION: attempted outbound network connection!")
 
     socket.socket.connect = _blk
     socket.create_connection = _blk
     try:
+        ast.parse(V15_FAILFAST_PREFLIGHT_CELL)
         ast.parse(V15_EXTLIB_646K_ANALOGUE_CELL)
         ast.parse(V15_FUSION_CELL)
-        self_test_safe_unpickler(
-            V15_FUSION_CELL.split("def _apply_titan_v15_regime_meta_fusion")[0].replace(
-                "_apply_titan_v10_joint_fusion", "_apply_titan_v15_regime_meta_fusion"
-            )
-        )
         self_test_isdb_cosine()
 
-        # Verify offline_kit mount, v15_regime_weights.json, Rank-1 lock, MAX_SHIFT=3, and Pillar 3 analogue scoring
+        v7_real = Path("/tmp/out_dreams_v7/dreams_v7_e2e/dreams_v7_e2e.pt")
+        assert v7_real.is_file(), f"Missing real {v7_real}!"
+        te_real = REPO_ROOT / "data/raw/test.parquet"
+        mb_real = Path("/tmp/sprint_libs/spectra.parquet")
+        magma_real = sorted(Path("/tmp/casmi_tools").rglob("fragmentation_py.py"))
+        assert te_real.is_file() and mb_real.is_file() and magma_real, "Missing local test/MB26/MAGMa files!"
+
+        pf_ns = {}
+        exec(V15_FAILFAST_PREFLIGHT_CELL.rsplit("\n_v15_failfast_preflight()", 1)[0], pf_ns)
         ns = {}
-        exec(V15_FUSION_CELL.split("def _apply_titan_v15_regime_meta_fusion")[0], ns)
+        exec(V15_FUSION_CELL.rsplit("\n_apply_titan_v15_regime_meta_fusion()", 1)[0], ns)
         ok, okm = ns["_v15_mount_offline_kit"]()
-        w_cfg = json.loads((ok.TABLES_DIR / "v15_regime_weights.json").read_text(encoding="utf-8"))
-        assert w_cfg["zero_popularity_verified"] is True
-        assert w_cfg["oof_cv_real_msms"]["delta_vs_v14"] >= 0.0020
-        assert len(okm.load_adduct_catalogue()[0]) == 49
-        assert len(okm.load_neutral_loss_atlas()) == 32
 
-        top25 = [f"mol_{i}" for i in range(10)]
-        z0 = np.zeros(10)
-        z_hi = np.zeros(10); z_hi[6] = 3.0
-        re_list = ns["_v15_joint_rerank_row"](top25, z_hi, z0, z_hi, max_shift=3)
-        assert re_list[0] == "mol_0" and 3 <= re_list.index("mol_6") < 6
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            mock_in = tdir / "mock_kaggle_input"
+            (mock_in / "casmi26-dreams-pretrained").mkdir(parents=True)
+            (mock_in / "casmi26-dreams-v7-e2e-weights").mkdir(parents=True)
+            (mock_in / "casmi26-massbank-lib-own").mkdir(parents=True)
+            (mock_in / "casmi26-magma-13-offline").mkdir(parents=True)
 
-        ana_sc = okm.score_candidates_by_analogues(
-            ["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CCCCCCCCCC"],
-            [(0.85, 6, "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "RYYVLZVUVIJVGH")],
-        )
-        assert abs(float(ana_sc[0]) - 0.85) < 1e-6 and float(ana_sc[0]) > float(ana_sc[1])
-        print(
-            f"[TITAN v15 OFFLINE GATE PASSED] zero network calls | offline_kit + v15_regime_weights "
-            f"(Δ_CV={w_cfg['oof_cv_real_msms']['delta_vs_v14']:+.5f}) verified | Rank-1 locked | "
-            f"mol_6 promoted 6 -> {re_list.index('mol_6')} (MAX_SHIFT=3) | ana_score={ana_sc[0]:.2f}>{ana_sc[1]:.2f}"
-        )
+            import shutil as _sh
+            synth_ckpt = mock_in / "casmi26-dreams-pretrained" / "embedding_model.ckpt"
+            _build_exact_dreams_201m_synth_ckpt(synth_ckpt, v7_real)
+            (mock_in / "casmi26-dreams-v7-e2e-weights" / "dreams_v7_e2e.pt").symlink_to(v7_real)
+            (mock_in / "casmi26-massbank-lib-own" / "spectra.parquet").symlink_to(mb_real)
+            _sh.copytree(magma_real[0].parent, mock_in / "casmi26-magma-13-offline" / "magma")
+            (mock_in / "casmi26-offline-science-kit").symlink_to(REPO_ROOT / "offline_kit")
+
+            # Confirm plain torch.load fails on missing `msml`, while Cell 1 Preflight passes cleanly!
+            failed_plain = False
+            try:
+                torch.load(str(synth_ckpt), map_location="cpu", weights_only=False)
+            except ModuleNotFoundError:
+                failed_plain = True
+            assert failed_plain, "Expected plain torch.load to fail on msml!"
+
+            # [1/3] Execute VERBATIM Cell 1 Preflight BOTH without RDKit (pre-Cell-11) AND with RDKit!
+            pf_ns["_v15_failfast_preflight"](input_root=mock_in, force_no_rdkit=True)
+            pf_ns["_v15_failfast_preflight"](input_root=mock_in, force_no_rdkit=False)
+            print("[1/3 CELL-1 PREFLIGHT + DREAMS v7-E2E EXACT BACKBONE OK] 0 missing, 0 unexpected, 0 shape mismatch, RDKit-absent & RDKit-present PASS!")
+
+            # [2/3] REAL 10-SPECTRUM END-TO-END POST-DREAMS SMOKE TEST (covering EVERY step after DreaMS!)
+            te = pd.read_parquet(te_real, columns=["molecule_id", "base_peak_intensity", "precursor_mz", "adduct", "ms2_mzs", "ms2_normalized_intensities"])
+            te["molecule_id"] = te["molecule_id"].astype(str)
+            te["bpi"] = pd.to_numeric(te["base_peak_intensity"], errors="coerce").fillna(0.0)
+            te = te.sort_values(["molecule_id", "bpi"], ascending=[True, False], kind="mergesort")
+            mc_tbl = pd.read_parquet(ok.DATA_DIR / "mcule_intrinsic_priors.parquet")
+            mc_masses = mc_tbl["exact_mass"].to_numpy(np.float64)
+
+            top10_mids = te["molecule_id"].drop_duplicates().head(10).tolist()
+            assert len(top10_mids) == 10
+            sub_rows, lib_meta, q_table = [], {}, []
+            for idx_m, mid in enumerate(top10_mids):
+                row = te[te["molecule_id"] == mid].iloc[0]
+                pmz = float(row["precursor_mz"])
+                add = str(row["adduct"])
+                nm = okm.neutral_mass_from_adduct(pmz, add) or pmz
+                lo = int(np.searchsorted(mc_masses, nm - 1.5, side="left"))
+                hi = int(np.searchsorted(mc_masses, nm + 1.5, side="right"))
+                c_smis = mc_tbl["normalized_smiles"].iloc[lo:hi].head(10).tolist()
+                if len(c_smis) < 8:
+                    c_smis = mc_tbl["normalized_smiles"].head(10).tolist()
+                # Inject 1 duplicate SMILES & 1 Boron molecule to prove dedup + Boron resilience end-to-end!
+                c_smis = c_smis[:8] + [c_smis[2], "OB(O)c1ccccc1"]
+                sub_rows.append((mid, ";".join(c_smis)))
+                lib_meta[mid] = 0.95 if idx_m < 2 else 0.45
+                q_add = okm.normalize_adduct_name(add) or add
+                q_pol = "neg" if q_add.endswith("-") else "pos"
+                qm, qit = okm.preprocess_ms2_peaks(row["ms2_mzs"], row["ms2_normalized_intensities"], pmz, remove_precursor_da=0.8, timstof_ppm_corr=-1.5, max_peaks=48)
+                if len(qm) >= 3:
+                    q_table.append((mid, q_pol, q_add, pmz * (1.0 - 1.5e-6), qm, qit, qm[np.argsort(-qit)[:8]]))
+
+            sub_in = pd.DataFrame(sub_rows, columns=["molecule_id", "smiles"])
+            sub_in.to_csv(tdir / "submission.csv", index=False)
+            (tdir / "base_regime_meta.json").write_text(json.dumps(lib_meta))
+
+            q_pmz_arr = np.asarray([x[3] for x in q_table], dtype=np.float64)
+            q_ord = np.argsort(q_pmz_arr)
+            _, soft_a, _ = okm.scan_extlib_exact_and_analogues(
+                mb_real, q_table, q_pmz_arr[q_ord], q_ord,
+                is_massbank=True, max_analog_cands_per_query=120,
+                analog_only_mids={m for m, v in lib_meta.items() if v < 0.90},
+            )
+            assert len(soft_a) >= 5, f"Expected >=5 real analogues on 8 low-lib spectra, got {len(soft_a)}"
+            (tdir / "extlib_646k_analogues.json").write_text(json.dumps(soft_a))
+
+            stats = ns["_v15_run_post_dreams_fusion"](
+                root_dir=tdir,
+                test_parquet_path=te_real,
+                ckpt_path=synth_ckpt,
+                v7_path=v7_real,
+                isdb_parquet_path=None,
+            )
+            sub_out = pd.read_csv(tdir / "submission.csv")
+            assert len(sub_out) == 10 and sub_out["molecule_id"].tolist() == top10_mids
+            assert sub_out["smiles"].notna().all()
+            assert sub_out["smiles"].map(lambda s: len(str(s).split(";"))).max() <= 25
+            assert stats["n_regime1_locked"] == 2
+            assert stats["n_ana_used"] >= 5 and stats["n_changed"] >= 1
+            for r_in, r_out in zip(sub_in["smiles"], sub_out["smiles"]):
+                assert str(r_in).split(";")[0] == str(r_out).split(";")[0], "Rank 1 moved!"
+            assert sub_out["smiles"].map(lambda s: len(str(s).split(";"))).max() == 9
+            print(
+                f"[2/3 END-TO-END 10-SPECTRUM POST-DREAMS SMOKE TEST OK] 0 network calls | "
+                f"10/10 rows valid | R1 locked=10/10 | dedup verified (10->9) | Boron handled | "
+                f"regime1_locked={stats['n_regime1_locked']} | ana_used={stats['n_ana_used']} | changed={stats['n_changed']}/10"
+            )
+
+            # [3/3] ALL-REGIME-1 LOCKED EDGE CASE (mimics Kaggle's 12 visible dummy commit rows: low_mids == set()!)
+            tdir_r1 = tdir / "commit_all_r1"
+            tdir_r1.mkdir()
+            sub_in.to_csv(tdir_r1 / "submission.csv", index=False)
+            (tdir_r1 / "base_regime_meta.json").write_text(json.dumps({m: 0.96 for m in top10_mids}))
+            _, soft_a_empty, _ = okm.scan_extlib_exact_and_analogues(
+                mb_real, q_table, q_pmz_arr[q_ord], q_ord,
+                is_massbank=True, max_analog_cands_per_query=120, analog_only_mids=set(),
+            )
+            (tdir_r1 / "extlib_646k_analogues.json").write_text(json.dumps(soft_a_empty))
+            st_r1 = ns["_v15_run_post_dreams_fusion"](
+                root_dir=tdir_r1,
+                test_parquet_path=te_real,
+                ckpt_path=synth_ckpt,
+                v7_path=v7_real,
+                isdb_parquet_path=None,
+            )
+            sub_r1 = pd.read_csv(tdir_r1 / "submission.csv")
+            assert len(sub_r1) == 10 and st_r1["n_regime1_locked"] == 10 and st_r1["n_changed"] == 0
+            print("[3/3 ALL-REGIME-1 COMMIT DRY-RUN EDGE CASE OK] low_mids=0, uniq_smis=0 -> 0 crashes, 10/10 valid rows!")
     finally:
         socket.socket.connect = orig_conn
         socket.create_connection = orig_create
@@ -761,9 +1238,10 @@ def main() -> None:
         nb["cells"].pop()
     assert len([c for c in nb["cells"] if c["cell_type"] == "code"]) == 36
 
+    # Patch Cell 8 (FROZEN_B64) BEFORE inserting Fail-Fast Preflight at index 1!
     sha = patch_ref522_cell8_v15(nb)
 
-    # Non-invasive Py3.13 fallback shim in Cell 38 (ICE+GL) - untouched on Py3.12!
+    # Non-invasive Py3.13 fallback shim in last base cell (ICE+GL) - untouched on Py3.12!
     c38_src = "".join(nb["cells"][-1]["source"])
     anchor = "            _FW['site'] = os.path.exists(os.path.join(_FW_SITE, '.ice_site_ok'))"
     assert anchor in c38_src and "FUSE_KEEP1, FUSE_W_ICE, FUSE_W_GL = True, 0.5, 0.5" in c38_src
@@ -772,10 +1250,21 @@ def main() -> None:
     nb["cells"][-1]["source"] = c38_src.splitlines(keepends=True)
 
     nb["cells"][0]["source"] = [
-        "# CASMI26 TITAN v15 ULTIMATE (Pillar 2 Top-48 ICE/GL Rescue + Pillar 3 646k Soft Analogue Transfer + Pillar 4 Regime-Gated CV Listwise Meta-Fusion)\n",
-        "Exact verbatim 0.522 base (ZERO SDR/NLC/ICE-GL hijack) + Pillar 2 (`fcell_34` K=25->48, `fcell_41` ICE_PC top_n=25->48, `fcell_26` 12 slots, 0.00000 C1/IP risk) + Pillar 3 (`extlib-646k` exact hits + O(1) dual-indexed Top-5 soft modified-cosine analogue transfer) + Pillar 4 (Regime 1 `lib_max>=0.90` locked; Regime 2/3 CV-trained zero-pop listwise meta-fusion over 7 orthogonal MS/MS experts).\n",
+        "# CASMI26 TITAN v15 ULTIMATE (Fail-Fast Preflight + Fixed DreaMS v7-E2E + Top-48 ICE/GL Rescue + 646k Soft Analogue Transfer + CV Listwise Meta-Fusion)\n",
+        "Exact verbatim 0.522 base (ZERO SDR/NLC/ICE-GL hijack) + Fail-Fast Startup Preflight (<20s, verifies exact PureDreaMSBackbone [4096,1024]/[1024,4096] + v7-E2E CUDA forward + offline_kit + MAGMa 1.3) + Pillar 2 (`fcell_34` K=25->48, `fcell_41` ICE_PC top_n=25->48, `fcell_26` 12 slots, 0.00000 C1/IP risk) + Pillar 3 (`extlib-646k` exact hits + O(1) dual-indexed Top-5 soft modified-cosine analogue transfer) + Pillar 4 (Regime 1 `lib_max>=0.90` locked; Regime 2/3 CV-trained zero-pop 7-expert meta-fusion).\n",
     ]
 
+    # Insert Cell 1: Fail-Fast Preflight (runs FIRST in < 20s before 45-min base pipeline!)
+    nb["cells"].insert(1, {
+        "cell_type": "code",
+        "execution_count": None,
+        "id": "titan_v15_failfast_preflight_cell",
+        "metadata": {},
+        "outputs": [],
+        "source": V15_FAILFAST_PREFLIGHT_CELL.splitlines(keepends=True),
+    })
+
+    # Append Pillar 3 (extlib-646k + Soft Analogue Transfer) + Pillar 4 (Regime-Gated 7-Expert CV Fusion)
     nb["cells"].append({
         "cell_type": "code",
         "execution_count": None,

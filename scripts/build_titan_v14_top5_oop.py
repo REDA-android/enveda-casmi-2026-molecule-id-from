@@ -43,10 +43,10 @@ from build_titan_v13_0522_clean import (
     SAFE_UNPICKLER_HELPER,
     self_test_safe_unpickler,
 )
-from build_titan_v4_dreams_csi import DREAMS_V7_RERANK_CELL
+from build_titan_v15_ultimate import DREAMS_V7_VERIFIED_ARCH
 from build_titan_v8_big_boom import ISDB_V5_RERANK_CELL, self_test_isdb_cosine
 
-DREAMS_V7_ARCH = DREAMS_V7_RERANK_CELL.split("def _apply_dreams_v7_csi_rerank")[0]
+DREAMS_V7_ARCH = DREAMS_V7_VERIFIED_ARCH
 ISDB_HELPERS = ISDB_V5_RERANK_CELL.split("def _apply_isdb_v5_rerank")[0]
 
 V14_OFFLINE_KIT_FUSION_BODY = r'''
@@ -201,21 +201,17 @@ def _apply_titan_v14_offline_kit_fusion():
     # 3. Expert 1: DreaMS v7-E2E (201M, FIXED _SafeUnpickler -> ZERO silent skip!)
     q_fp_logits, q_clip, smi_fp4096, smi_clip = {}, {}, {}, {}
     log_pi = log_1mpi = None
-    ckpt_hits = sorted(_d7_Path('/kaggle/input').rglob('embedding_model.ckpt'))
-    v7_hits = sorted(_d7_Path('/kaggle/input').rglob('dreams_v7_e2e.pt'))
+    ckpt_hits = sorted(
+        _d7_Path('/kaggle/input').rglob('embedding_model.ckpt'),
+        key=lambda p: ('casmi26-dreams-pretrained' not in str(p).lower(), len(str(p))),
+    )
+    v7_hits = sorted(
+        _d7_Path('/kaggle/input').rglob('dreams_v7_e2e.pt'),
+        key=lambda p: ('casmi26-dreams-v7-e2e' not in str(p).lower(), len(str(p))),
+    )
     assert ckpt_hits and v7_hits, 'FATAL: DreaMS v7-E2E weights missing!'
     dev = _d7_th.device('cuda' if _d7_th.cuda.is_available() else 'cpu')
-    sd = _d7_load_backbone_sd(ckpt_hits[0])
-    backbone = _D7Backbone(sd)
-    v7 = _d7_th.load(v7_hits[0], map_location='cpu', weights_only=False)
-    backbone.load_state_dict(v7['backbone_unfrozen_sd'], strict=False)
-    backbone = backbone.to(dev).eval()
-    head = _D7DualEncoder().to(dev)
-    head.load_state_dict(v7['head_sd'], strict=True)
-    head.eval()
-    pi = _d7_np.clip(v7['fp_bit_prior'].numpy().astype(_d7_np.float64), 1e-4, 1.0 - 1e-4)
-    log_pi = _d7_np.log(pi)
-    log_1mpi = _d7_np.log(1.0 - pi)
+    backbone, head, log_pi, log_1mpi = _d7_load_full_v7(ckpt_hits[0], v7_hits[0], dev)
 
     spec_arrs, spec_mids = [], []
     for mid, sp_list in q_specs.items():
