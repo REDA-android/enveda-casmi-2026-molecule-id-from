@@ -27,6 +27,34 @@ def calibrate_intra_query(
     return z, prob
 
 
+def compute_intra_query_features(
+    vals: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+    clip_z: float = 3.5,
+    temp: float = 1.0,
+) -> dict[str, np.ndarray]:
+    """Per-spectrum cross-modal calibration: z-score, softmax prob, margin-to-top1, margin-to-top2, rank-percentile."""
+    arr = np.asarray(vals, dtype=np.float64)
+    n = len(arr)
+    z, prob = calibrate_intra_query(arr, valid_mask=valid_mask, clip_z=clip_z, temp=temp)
+    m1 = np.zeros(n, dtype=np.float64)
+    m2 = np.zeros(n, dtype=np.float64)
+    rpct = np.full(n, 0.5, dtype=np.float64)
+    m = np.ones(n, dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    idx = np.where(m)[0]
+    if len(idx) >= 2:
+        z_sub = z[idx]
+        ord_desc = np.argsort(-z_sub, kind="mergesort")
+        top1_v = float(z_sub[ord_desc[0]])
+        top2_v = float(z_sub[ord_desc[1]])
+        m1[idx] = z_sub - top1_v
+        m2[idx] = z_sub - top2_v
+        ranks = np.empty(len(idx), dtype=np.float64)
+        ranks[ord_desc] = np.arange(len(idx), dtype=np.float64) / max(1, len(idx) - 1)
+        rpct[idx] = 1.0 - ranks  # 1.0 = best, 0.0 = worst
+    return {"z": z, "prob": prob, "margin_top1": m1, "margin_top2": m2, "rank_pct": rpct}
+
+
 def tanimoto_consensus_rerank(
     smiles_list: list[str],
     base_scores: np.ndarray,

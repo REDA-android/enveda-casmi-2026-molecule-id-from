@@ -60,11 +60,14 @@ def run_strict_offline_tests() -> None:
             normalize_adduct_name,
             precursor_mz_from_neutral,
             preprocess_ms2_peaks,
+            scan_extlib_exact_and_analogues,
             score_candidate_intrinsic,
+            score_candidates_by_analogues,
             score_mol_magma_asymmetric,
             score_neutral_loss_specificity,
             tanimoto_consensus_rerank,
             validate_and_dedup_top25,
+            compute_intra_query_features,
         )
 
         # 1. Verify manifest & Kaggle dataset metadata (0 missing files, exact SHA-256 match)
@@ -91,7 +94,16 @@ def run_strict_offline_tests() -> None:
         mc_tbl = pd.read_parquet(DATA_DIR / "mcule_intrinsic_priors.parquet")
         mc_masses = mc_tbl["exact_mass"].to_numpy(dtype=np.float64)
         assert np.all(np.diff(mc_masses) >= 0), "mcule_intrinsic_priors not sorted by exact_mass!"
-        print(f"[2/5 TABLES OK] 49 adducts, 32 MS2Analyzer losses, {len(fp_tbl):,} formulas, {len(mc_tbl):,} pre-scored structures")
+        v15_w = json.loads((TABLES_DIR / "v15_regime_weights.json").read_text(encoding="utf-8"))
+        assert v15_w["zero_popularity_verified"] is True
+        assert v15_w["oof_cv_real_msms"]["delta_vs_v14"] >= 0.0020
+        for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
+            warr = np.asarray(v15_w[wk], dtype=np.float64)
+            assert len(warr) == len(v15_w["feature_names"]) and np.all(np.isfinite(warr))
+        print(
+            f"[2/5 TABLES OK] 49 adducts, 32 MS2Analyzer losses, {len(fp_tbl):,} formulas, "
+            f"{len(mc_tbl):,} pre-scored structures, v15_regime_weights (Δ_CV={v15_w['oof_cv_real_msms']['delta_vs_v14']:+.5f})"
+        )
 
         # 3. Verify intrinsic chemistry (non-constant, non-NaN) & SMARTS neutral-loss specificity
         np_caff, sa_caff = ertl_np_and_sa("Cn1cnc2c1c(=O)n(C)c(=O)n2C")
@@ -115,16 +127,37 @@ def run_strict_offline_tests() -> None:
         mg_good = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664]), np.array([0.2, 1.0]), 195.088)
         mg_bad = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), 195.088)
         assert mg_good is not None and mg_bad is not None and mg_good["asymmetric_score"] > mg_bad["asymmetric_score"]
+        assert "top5_unexplained_frac" in mg_good and "top5_unexplained_frac" in mg_bad
+        assert mg_bad["top5_unexplained_frac"] > mg_good["top5_unexplained_frac"]
+        mb_boron = Chem.MolToMolBlock(Chem.MolFromSmiles("OB(O)c1ccccc1"))
+        assert score_mol_magma_asymmetric(frag_mod, mb_boron, 1, np.array([110.07]), np.array([1.0]), 123.06) is None
         cov = compute_asymmetric_coverage(np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), np.array([110.0714, 138.0664]))
         assert cov["unexplained_major_intensity"] > 0.7 and cov["asymmetric_score"] < 0.0
         dedup = validate_and_dedup_top25(["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CN1C=NC2=C1C(=O)N(C)C(=O)N2C", "BAD_SMI", "CCO"])
         assert len(dedup) == 2 and canonicalize_and_key("CCO")[1] is not None
-        print(f"[4/5 MAGMA+COV OK] MAGMa asym good={mg_good['asymmetric_score']:.3f} > unexpl_major={mg_bad['asymmetric_score']:.3f}")
+
+        # Verify Pillar 3 soft analogue Tanimoto transfer & Pillar 4 intra-query feature extractor
+        ana_sc = score_candidates_by_analogues(
+            ["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "Cn1cnc2c1c(=O)[nH]c(=O)n2C", "CCCCCCCCCC"],
+            [(0.80, 6, "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "RYYVLZVUVIJVGH")],
+        )
+        assert np.all(np.isfinite(ana_sc)) and abs(ana_sc[0] - 0.80) < 1e-6 and ana_sc[0] > ana_sc[1] > ana_sc[2]
+        iqf = compute_intra_query_features(np.array([3.0, 1.5, 0.5, -1.0]))
+        for k_iq in ("z", "prob", "margin_top1", "margin_top2", "rank_pct"):
+            assert k_iq in iqf and np.all(np.isfinite(iqf[k_iq]))
+        assert abs(float(np.sum(iqf["prob"])) - 1.0) < 1e-6 and abs(float(iqf["margin_top1"][0])) < 1e-9
+        assert abs(float(iqf["rank_pct"][0]) - 1.0) < 1e-9 and abs(float(iqf["rank_pct"][-1])) < 1e-9
+        print(
+            f"[4/5 MAGMA+COV+ANALOGUE OK] MAGMa asym good={mg_good['asymmetric_score']:.3f} > "
+            f"unexpl_major={mg_bad['asymmetric_score']:.3f} (top5_miss={mg_bad['top5_unexplained_frac']:.2f}), "
+            f"ana_transfer={ana_sc[0]:.2f}>{ana_sc[1]:.2f}>{ana_sc[2]:.2f}"
+        )
 
         # 5. Real 10-spectrum end-to-end smoke test on `data/raw/test.parquet`!
         te = pd.read_parquet(REPO_ROOT / "data/raw/test.parquet")
         n_tested = 0
         all_intr_vals, all_magma_vals, all_nl_vals = [], [], []
+        q_table_test = []
         for _, row in te.groupby("molecule_id", sort=False).head(1).head(10).iterrows():
             pmz = float(row["precursor_mz"])
             add = str(row["adduct"])
@@ -134,6 +167,9 @@ def run_strict_offline_tests() -> None:
             assert len(qm) > 0 and np.all(np.isfinite(qm)) and np.all(np.isfinite(qit))
             c_self, n_m = greedy_modified_cosine(qm, qit, qm, qit)
             assert abs(c_self - 1.0) < 1e-6 and n_m == len(qm)
+            pol = "neg" if add.endswith("-") else "pos"
+            top8 = qm[np.argsort(-qit)[:8]]
+            q_table_test.append((str(row["molecule_id"]), pol, normalize_adduct_name(add) or add, pmz, qm, qit, top8))
 
             # Lookup nearby candidates in offline mcule index (+/- 0.5 Da to guarantee >=5 test cands)
             lo = int(np.searchsorted(mc_masses, nm - 0.5, side="left"))
@@ -141,7 +177,6 @@ def run_strict_offline_tests() -> None:
             c_smis = mc_tbl["normalized_smiles"].iloc[lo:hi].head(8).tolist()
             if len(c_smis) < 4:
                 c_smis = mc_tbl["normalized_smiles"].head(6).tolist()
-            pol = "neg" if add.endswith("-") else "pos"
             ion_m = -1 if pol == "neg" else 1
 
             base_sc = np.linspace(1.0, 0.2, len(c_smis))
@@ -164,10 +199,22 @@ def run_strict_offline_tests() -> None:
         assert all(np.isfinite(v) for v in all_intr_vals + all_nl_vals + all_magma_vals)
         z_cal, p_cal = calibrate_intra_query(np.array(all_intr_vals[:6]))
         assert abs(float(np.sum(p_cal)) - 1.0) < 1e-6 and np.all(np.isfinite(z_cal))
+
+        mb_pq = Path("/tmp/sprint_libs/spectra.parquet")
+        ana_msg = "mb26_not_present"
+        if mb_pq.is_file():
+            q_pmz_arr = np.array([q[3] for q in q_table_test], dtype=np.float64)
+            q_ord = np.argsort(q_pmz_arr)
+            ex_h, soft_a, st_a = scan_extlib_exact_and_analogues(
+                mb_pq, q_table_test, q_pmz_arr[q_ord], q_ord, is_massbank=True, max_analog_cands_per_query=150
+            )
+            assert len(soft_a) >= 1, "Expected >=1 real soft analogue hit on MassBank-2026!"
+            ana_msg = f"mb26_exact={len(ex_h)}, soft_analogues={len(soft_a)}/10 (scored={st_a['n_analog_scored']})"
+
         print(
             f"[5/5 10-SPECTRUM REAL SMOKE TEST OK] 10/10 spectra passed | "
             f"std(ErtlNP)={np.std(all_intr_vals):.3f}, std(MAGMa_asym)={np.std(all_magma_vals):.3f}, "
-            f"0 NaN, 0 network calls in {time.time()-t0:.1f}s"
+            f"{ana_msg}, 0 NaN, 0 network calls in {time.time()-t0:.1f}s"
         )
     finally:
         socket.socket.connect = orig_connect

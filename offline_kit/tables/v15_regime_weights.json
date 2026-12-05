@@ -1,0 +1,124 @@
+{
+  "selected_mode": "global_listwise",
+  "zero_popularity_verified": true,
+  "cv_protocol": "5-fold GroupKFold(InChIKey14), self-InChIKey14 strictly masked in MassBank-2026",
+  "n_real_msms_queries": 300,
+  "analogue_coverage": 0.8533,
+  "feature_names": [
+    "mg_new_z",
+    "mg_new_prob",
+    "mg_new_m1",
+    "mg_new_rpct",
+    "neg_top5_miss",
+    "ana_z",
+    "ana_prob",
+    "ana_m1",
+    "ana_raw",
+    "nl_z",
+    "ertl_np_z",
+    "neg_sa_z",
+    "esi_pol_z",
+    "tan_cons_z"
+  ],
+  "weights_global": [
+    0.044305,
+    0.00248,
+    0.04428,
+    0.013481,
+    0.0086,
+    0.101395,
+    0.00818,
+    0.101395,
+    0.011597,
+    0.009705,
+    -0.004215,
+    0.021501,
+    0.010282,
+    0.042486
+  ],
+  "weights_regime_sparse": [
+    0.038446,
+    0.002332,
+    0.03843,
+    0.011751,
+    0.007277,
+    0.084164,
+    0.007082,
+    0.084164,
+    0.010545,
+    0.009023,
+    -0.003107,
+    0.020355,
+    0.011484,
+    0.034615
+  ],
+  "weights_regime_rich_pos": [
+    0.037864,
+    0.002131,
+    0.037848,
+    0.011369,
+    0.007281,
+    0.08719,
+    0.007047,
+    0.08719,
+    0.009637,
+    0.008017,
+    -0.004344,
+    0.018255,
+    0.00647,
+    0.036198
+  ],
+  "weights_regime_rich_neg": [
+    0.038671,
+    0.001993,
+    0.03864,
+    0.011894,
+    0.007677,
+    0.088259,
+    0.006869,
+    0.088259,
+    0.010157,
+    0.008706,
+    -0.002965,
+    0.018213,
+    0.010737,
+    0.03921
+  ],
+  "oof_cv_real_msms": {
+    "random_mrr25": 0.16481,
+    "v14_mrr25": 0.30605,
+    "v14_plus_top5_magma": 0.30605,
+    "analogue_alone_mrr25": 0.37999,
+    "v14_plus_analogue": 0.40996,
+    "v15_global_mrr25": 0.41482,
+    "v15_regime_mrr25": 0.4139,
+    "delta_vs_v14": 0.10877,
+    "regimes": {
+      "Regime-2 Sparse (<10 peaks)": {
+        "n": 48,
+        "v14": 0.34837,
+        "v15": 0.3791,
+        "delta": 0.03073
+      },
+      "Regime-3a Rich ESI+": {
+        "n": 154,
+        "v14": 0.28827,
+        "v15": 0.42381,
+        "delta": 0.13554
+      },
+      "Regime-3b Rich ESI-": {
+        "n": 98,
+        "v14": 0.31324,
+        "v15": 0.41536,
+        "delta": 0.10212
+      }
+    }
+  },
+  "stage1_np_panel_recall_zero_pop": {
+    "R@12": 0.7642,
+    "R@25": 0.8211,
+    "R@48": 0.9024,
+    "R@64": 0.9268,
+    "R@128": 0.9512
+  }
+}
