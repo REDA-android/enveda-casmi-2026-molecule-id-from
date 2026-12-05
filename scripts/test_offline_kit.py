@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""100% Offline Verification Gate for `offline_kit/`.
+
+Blocks `socket.socket.connect` and `socket.create_connection`, imports every module and raw table
+in `offline_kit/`, runs a real smoke test on 10 MS2 spectra from `data/raw/test.parquet`,
+verifies non-NaN/non-constant outputs, SHA-256 manifest integrity, 0 network calls, and
+Kaggle dataset readiness.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_strict_offline_tests() -> None:
+    t0 = time.time()
+    orig_connect = socket.socket.connect
+    orig_create = socket.create_connection
+
+    def _blocked_net(*args, **kwargs):
+        raise RuntimeError("OFFLINE VIOLATION: attempted outbound network connection!")
+
+    socket.socket.connect = _blocked_net
+    socket.create_connection = _blocked_net
+    try:
+        from rdkit import Chem
+        from offline_kit import DATA_DIR, KIT_ROOT, TABLES_DIR
+        from offline_kit.modules import (
+            adduct_ppm_error,
+            calibrate_intra_query,
+            canonicalize_and_key,
+            compute_asymmetric_coverage,
+            ertl_np_and_sa,
+            formula_exact_mass,
+            formula_rdbe_and_np_elem,
+            greedy_modified_cosine,
+            init_magma_engine,
+            ionizable_polarity_score,
+            load_adduct_catalogue,
+            load_neutral_loss_atlas,
+            neutral_mass_from_adduct,
+            normalize_adduct_name,
+            precursor_mz_from_neutral,
+            preprocess_ms2_peaks,
+            score_candidate_intrinsic,
+            score_mol_magma_asymmetric,
+            score_neutral_loss_specificity,
+            tanimoto_consensus_rerank,
+            validate_and_dedup_top25,
+        )
+
+        # 1. Verify manifest & Kaggle dataset metadata (0 missing files, exact SHA-256 match)
+        manifest = json.loads((DATA_DIR / "manifest.json").read_text(encoding="utf-8"))
+        assert (KIT_ROOT / "dataset-metadata.json").is_file(), "Missing Kaggle dataset-metadata.json"
+        for rel, info in manifest["files"].items():
+            fp = KIT_ROOT / rel
+            assert fp.is_file(), f"Missing manifest file: {fp}"
+            assert _sha256(fp) == info["sha256"], f"SHA-256 mismatch on {rel}"
+        print(f"[1/5 MANIFEST OK] {len(manifest['files'])} files verified (0 missing, exact SHA-256)")
+
+        # 2. Verify raw tables: 49 adducts + 32 MS2Analyzer neutral losses + formula & mcule parquets
+        by_name, aliases = load_adduct_catalogue()
+        atlas = load_neutral_loss_atlas()
+        assert len(by_name) == 49, f"Expected 49 adducts, got {len(by_name)}"
+        assert len(atlas) == 32, f"Expected 32 neutral losses, got {len(atlas)}"
+        assert normalize_adduct_name("[M+CH2O2-H]-") == "[M+FA-H]-"
+        caff_m = formula_exact_mass("C8H10N4O2")
+        assert caff_m is not None and abs(caff_m - 194.0803756) < 1e-5
+        assert abs(adduct_ppm_error(caff_m, 195.087652, "[M+H]+", timstof_ppm_corr=0.0)) < 0.05
+        assert abs(precursor_mz_from_neutral(caff_m, "[M+H]+") - 195.087652) < 1e-4
+
+        fp_tbl = pd.read_parquet(DATA_DIR / "formula_physics_lookup.parquet")
+        mc_tbl = pd.read_parquet(DATA_DIR / "mcule_intrinsic_priors.parquet")
+        mc_masses = mc_tbl["exact_mass"].to_numpy(dtype=np.float64)
+        assert np.all(np.diff(mc_masses) >= 0), "mcule_intrinsic_priors not sorted by exact_mass!"
+        print(f"[2/5 TABLES OK] 49 adducts, 32 MS2Analyzer losses, {len(fp_tbl):,} formulas, {len(mc_tbl):,} pre-scored structures")
+
+        # 3. Verify intrinsic chemistry (non-constant, non-NaN) & SMARTS neutral-loss specificity
+        np_caff, sa_caff = ertl_np_and_sa("Cn1cnc2c1c(=O)n(C)c(=O)n2C")
+        np_flav, sa_flav = ertl_np_and_sa("O=c1c(O)c(-c2ccc(O)c(O)c2)oc2cc(O)cc(O)c12")  # Quercetin
+        assert np.isfinite(np_caff) and np.isfinite(np_flav) and np_flav > np_caff
+        assert ionizable_polarity_score("CC(=O)O", "negative") > ionizable_polarity_score("CCN", "negative")
+        assert ionizable_polarity_score("CCN", "positive") > ionizable_polarity_score("CCCC", "positive")
+        rdbe_ok, rdbe_v, np_el = formula_rdbe_and_np_elem("C15H10O7")
+        assert rdbe_ok == 1.0 and rdbe_v == 11.0 and np_el == 1.0
+
+        # Asymmetric sulfate loss test: sulfate molecule gets positive bonus, non-sulfate gets penalized
+        s_has = score_neutral_loss_specificity("c1ccccc1OS(=O)(=O)O", 173.0, np.array([93.043]), np.array([1.0]), timstof_ppm_corr=0.0)
+        s_no = score_neutral_loss_specificity("c1ccccc1OCC(=O)O", 173.0, np.array([93.043]), np.array([1.0]), timstof_ppm_corr=0.0)
+        assert s_has["nl_combined"] > s_no["nl_combined"] and s_no["nl_smarts_penalty"] > 0.0
+        print(f"[3/5 PHYSICS OK] Ertl NP quercetin={np_flav:.3f} > caffeine={np_caff:.3f}, NL sulfate={s_has['nl_combined']:.3f} > non-S={s_no['nl_combined']:.3f}")
+
+        # 4. Verify MAGMa 1.3 asymmetric scorer + coverage + SMILES dedup + Tanimoto diffusion
+        frag_mod = init_magma_engine()
+        assert frag_mod is not None, "MAGMa 1.3 engine not found!"
+        mb_caff = Chem.MolToMolBlock(Chem.MolFromSmiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C"))
+        mg_good = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664]), np.array([0.2, 1.0]), 195.088)
+        mg_bad = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), 195.088)
+        assert mg_good is not None and mg_bad is not None and mg_good["asymmetric_score"] > mg_bad["asymmetric_score"]
+        cov = compute_asymmetric_coverage(np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), np.array([110.0714, 138.0664]))
+        assert cov["unexplained_major_intensity"] > 0.7 and cov["asymmetric_score"] < 0.0
+        dedup = validate_and_dedup_top25(["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CN1C=NC2=C1C(=O)N(C)C(=O)N2C", "BAD_SMI", "CCO"])
+        assert len(dedup) == 2 and canonicalize_and_key("CCO")[1] is not None
+        print(f"[4/5 MAGMA+COV OK] MAGMa asym good={mg_good['asymmetric_score']:.3f} > unexpl_major={mg_bad['asymmetric_score']:.3f}")
+
+        # 5. Real 10-spectrum end-to-end smoke test on `data/raw/test.parquet`!
+        te = pd.read_parquet(REPO_ROOT / "data/raw/test.parquet")
+        n_tested = 0
+        all_intr_vals, all_magma_vals, all_nl_vals = [], [], []
+        for _, row in te.groupby("molecule_id", sort=False).head(1).head(10).iterrows():
+            pmz = float(row["precursor_mz"])
+            add = str(row["adduct"])
+            nm = neutral_mass_from_adduct(pmz, add)
+            assert nm is not None and np.isfinite(nm), f"Failed neutral mass for {add} {pmz}"
+            qm, qit = preprocess_ms2_peaks(row["ms2_mzs"], row["ms2_normalized_intensities"], pmz)
+            assert len(qm) > 0 and np.all(np.isfinite(qm)) and np.all(np.isfinite(qit))
+            c_self, n_m = greedy_modified_cosine(qm, qit, qm, qit)
+            assert abs(c_self - 1.0) < 1e-6 and n_m == len(qm)
+
+            # Lookup nearby candidates in offline mcule index (+/- 0.5 Da to guarantee >=5 test cands)
+            lo = int(np.searchsorted(mc_masses, nm - 0.5, side="left"))
+            hi = int(np.searchsorted(mc_masses, nm + 0.5, side="right"))
+            c_smis = mc_tbl["normalized_smiles"].iloc[lo:hi].head(8).tolist()
+            if len(c_smis) < 4:
+                c_smis = mc_tbl["normalized_smiles"].head(6).tolist()
+            pol = "neg" if add.endswith("-") else "pos"
+            ion_m = -1 if pol == "neg" else 1
+
+            base_sc = np.linspace(1.0, 0.2, len(c_smis))
+            order, z_tan = tanimoto_consensus_rerank(c_smis, base_sc, top_k=25, lock_rank1=True)
+            assert order[0] == 0 and np.all(np.isfinite(z_tan))
+            for sm in c_smis[:3]:
+                m_obj = Chem.MolFromSmiles(sm)
+                intr = score_candidate_intrinsic(m_obj, ion_mode=pol)
+                nl = score_neutral_loss_specificity(m_obj, pmz, qm, qit)
+                mg = score_mol_magma_asymmetric(frag_mod, Chem.MolToMolBlock(m_obj), ion_m, qm[:24], qit[:24], pmz)
+                all_intr_vals.append(intr["ertl_np"])
+                all_nl_vals.append(nl["nl_combined"])
+                if mg is not None:
+                    all_magma_vals.append(mg["asymmetric_score"])
+            n_tested += 1
+
+        assert n_tested == 10, f"Expected 10 spectra tested, got {n_tested}"
+        assert np.std(all_intr_vals) > 1e-4, "Ertl NP-Score was constant!"
+        assert np.std(all_magma_vals) > 1e-4, "MAGMa asymmetric score was constant!"
+        assert all(np.isfinite(v) for v in all_intr_vals + all_nl_vals + all_magma_vals)
+        z_cal, p_cal = calibrate_intra_query(np.array(all_intr_vals[:6]))
+        assert abs(float(np.sum(p_cal)) - 1.0) < 1e-6 and np.all(np.isfinite(z_cal))
+        print(
+            f"[5/5 10-SPECTRUM REAL SMOKE TEST OK] 10/10 spectra passed | "
+            f"std(ErtlNP)={np.std(all_intr_vals):.3f}, std(MAGMa_asym)={np.std(all_magma_vals):.3f}, "
+            f"0 NaN, 0 network calls in {time.time()-t0:.1f}s"
+        )
+    finally:
+        socket.socket.connect = orig_connect
+        socket.create_connection = orig_create
+
+
+if __name__ == "__main__":
+    run_strict_offline_tests()
