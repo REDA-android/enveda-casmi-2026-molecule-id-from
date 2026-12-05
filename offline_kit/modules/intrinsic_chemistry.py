@@ -136,3 +136,28 @@ def score_candidate_intrinsic(mol_or_smiles: Any, ion_mode: str = "positive") ->
         "rdbe_valid": float(rdbe_ok),
         "np_elem": float(np_el),
     }
+
+
+@lru_cache(maxsize=1)
+def load_coconut_lotus_lookup() -> tuple[frozenset[str], frozenset[str]]:
+    """Load strictly binary (zero-popularity) COCONUT 2.0 & LOTUS InChIKey14 membership sets."""
+    import pandas as pd
+    from offline_kit import DATA_DIR
+
+    p = DATA_DIR / "coconut_lotus_ik14.parquet"
+    if not p.is_file():
+        return frozenset(), frozenset()
+    df = pd.read_parquet(p, columns=["inchikey14", "in_coconut", "in_lotus"])
+    coco = frozenset(df.loc[df["in_coconut"].astype(bool), "inchikey14"].astype(str))
+    lotus = frozenset(df.loc[df["in_lotus"].astype(bool), "inchikey14"].astype(str))
+    return coco, lotus
+
+
+def coconut_lotus_membership(inchikey14: str) -> tuple[float, float]:
+    """Return binary `(in_coconut, in_lotus)` in `{0.0, 1.0}` (ZERO citation/popularity counts)."""
+    if not inchikey14 or len(inchikey14) < 14:
+        return 0.0, 0.0
+    ik = str(inchikey14)[:14]
+    coco, lotus = load_coconut_lotus_lookup()
+    return (1.0 if ik in coco else 0.0), (1.0 if ik in lotus else 0.0)
+

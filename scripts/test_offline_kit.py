@@ -45,9 +45,12 @@ def run_strict_offline_tests() -> None:
         from offline_kit import DATA_DIR, KIT_ROOT, TABLES_DIR
         from offline_kit.modules import (
             adduct_ppm_error,
+            build_test_molecular_network,
             calibrate_intra_query,
             canonicalize_and_key,
+            coconut_lotus_membership,
             compute_asymmetric_coverage,
+            compute_intra_query_features,
             ertl_np_and_sa,
             formula_exact_mass,
             formula_rdbe_and_np_elem,
@@ -55,19 +58,22 @@ def run_strict_offline_tests() -> None:
             init_magma_engine,
             ionizable_polarity_score,
             load_adduct_catalogue,
+            load_coconut_lotus_lookup,
             load_neutral_loss_atlas,
             neutral_mass_from_adduct,
             normalize_adduct_name,
             precursor_mz_from_neutral,
             preprocess_ms2_peaks,
+            propagate_network_consensus,
             scan_extlib_exact_and_analogues,
             score_candidate_intrinsic,
             score_candidates_by_analogues,
+            score_candidates_by_biochem_derivatives,
+            score_contrastive_isomers,
             score_mol_magma_asymmetric,
             score_neutral_loss_specificity,
             tanimoto_consensus_rerank,
             validate_and_dedup_top25,
-            compute_intra_query_features,
         )
 
         # 1. Verify manifest & Kaggle dataset metadata (0 missing files, exact SHA-256 match)
@@ -79,7 +85,7 @@ def run_strict_offline_tests() -> None:
             assert _sha256(fp) == info["sha256"], f"SHA-256 mismatch on {rel}"
         print(f"[1/5 MANIFEST OK] {len(manifest['files'])} files verified (0 missing, exact SHA-256)")
 
-        # 2. Verify raw tables: 49 adducts + 32 MS2Analyzer neutral losses + formula & mcule parquets
+        # 2. Verify raw tables: 49 adducts + 32 MS2Analyzer neutral losses + formula & mcule parquets + COCONUT/LOTUS binary
         by_name, aliases = load_adduct_catalogue()
         atlas = load_neutral_loss_atlas()
         assert len(by_name) == 49, f"Expected 49 adducts, got {len(by_name)}"
@@ -94,15 +100,35 @@ def run_strict_offline_tests() -> None:
         mc_tbl = pd.read_parquet(DATA_DIR / "mcule_intrinsic_priors.parquet")
         mc_masses = mc_tbl["exact_mass"].to_numpy(dtype=np.float64)
         assert np.all(np.diff(mc_masses) >= 0), "mcule_intrinsic_priors not sorted by exact_mass!"
+        cl_p = DATA_DIR / "coconut_lotus_ik14.parquet"
+        cl_msg = ""
+        if cl_p.is_file():
+            cl_df = pd.read_parquet(cl_p)
+            assert list(cl_df.columns) == ["inchikey14", "in_coconut", "in_lotus"], "Unexpected COCONUT/LOTUS columns!"
+            coco_s, lotus_s = load_coconut_lotus_lookup()
+            assert len(coco_s) > 300_000 and len(lotus_s) > 100_000
+            assert coconut_lotus_membership("REFJWTPEDVJJIY") == (1.0, 1.0)  # Quercetin
+            cl_msg = f", COCONUT/LOTUS({len(cl_df):,} bin)"
         v15_w = json.loads((TABLES_DIR / "v15_regime_weights.json").read_text(encoding="utf-8"))
         assert v15_w["zero_popularity_verified"] is True
         assert v15_w["oof_cv_real_msms"]["delta_vs_v14"] >= 0.0020
         for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
             warr = np.asarray(v15_w[wk], dtype=np.float64)
             assert len(warr) == len(v15_w["feature_names"]) and np.all(np.isfinite(warr))
+        v16_msg = ""
+        v16_wp = TABLES_DIR / "v16_regime_weights.json"
+        if v16_wp.is_file():
+            v16_w = json.loads(v16_wp.read_text(encoding="utf-8"))
+            assert v16_w["zero_popularity_verified"] is True
+            assert v16_w["oof_cv_summary"]["delta_v16_vs_v15"] >= 0.0020
+            assert 0.50 <= float(v16_w.get("molnet_min_mod_cos", 0.60)) <= 0.90
+            for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
+                warr = np.asarray(v16_w[wk], dtype=np.float64)
+                assert len(warr) == len(v16_w["feature_names"]) and np.all(np.isfinite(warr))
+            v16_msg = f", v16_regime_weights ({len(v16_w['feature_names'])}f, Δ_vs_v15={v16_w['oof_cv_summary']['delta_v16_vs_v15']:+.5f})"
         print(
             f"[2/5 TABLES OK] 49 adducts, 32 MS2Analyzer losses, {len(fp_tbl):,} formulas, "
-            f"{len(mc_tbl):,} pre-scored structures, v15_regime_weights (Δ_CV={v15_w['oof_cv_real_msms']['delta_vs_v14']:+.5f})"
+            f"{len(mc_tbl):,} pre-scored structures{cl_msg}, v15_regime_weights (Δ_CV={v15_w['oof_cv_real_msms']['delta_vs_v14']:+.5f}){v16_msg}"
         )
 
         # 3. Verify intrinsic chemistry (non-constant, non-NaN) & SMARTS neutral-loss specificity
@@ -120,37 +146,79 @@ def run_strict_offline_tests() -> None:
         assert s_has["nl_combined"] > s_no["nl_combined"] and s_no["nl_smarts_penalty"] > 0.0
         print(f"[3/5 PHYSICS OK] Ertl NP quercetin={np_flav:.3f} > caffeine={np_caff:.3f}, NL sulfate={s_has['nl_combined']:.3f} > non-S={s_no['nl_combined']:.3f}")
 
-        # 4. Verify MAGMa 1.3 asymmetric scorer + coverage + SMILES dedup + Tanimoto diffusion
+        # 4. Verify MAGMa 1.3 asymmetric scorer (+ global cache) + coverage + SMILES dedup + v16 modules
         frag_mod = init_magma_engine()
         assert frag_mod is not None, "MAGMa 1.3 engine not found!"
         mb_caff = Chem.MolToMolBlock(Chem.MolFromSmiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C"))
-        mg_good = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664]), np.array([0.2, 1.0]), 195.088)
-        mg_bad = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), 195.088)
-        assert mg_good is not None and mg_bad is not None and mg_good["asymmetric_score"] > mg_bad["asymmetric_score"]
-        assert "top5_unexplained_frac" in mg_good and "top5_unexplained_frac" in mg_bad
+        mg_cache = {}
+        mg_good = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664]), np.array([0.2, 1.0]), 195.088, frag_cache=mg_cache, cache_key="RYYVLZVUVIJVGH")
+        mg_good_cached = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664]), np.array([0.2, 1.0]), 195.088, frag_cache=mg_cache, cache_key="RYYVLZVUVIJVGH")
+        mg_bad = score_mol_magma_asymmetric(frag_mod, mb_caff, 1, np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), 195.088, frag_cache=mg_cache, cache_key="RYYVLZVUVIJVGH")
+        assert mg_good is not None and mg_good_cached is not None and abs(mg_good["asymmetric_score"] - mg_good_cached["asymmetric_score"]) < 1e-12
+        assert len(mg_cache) == 1 and mg_bad is not None and mg_good["asymmetric_score"] > mg_bad["asymmetric_score"]
         assert mg_bad["top5_unexplained_frac"] > mg_good["top5_unexplained_frac"]
         mb_boron = Chem.MolToMolBlock(Chem.MolFromSmiles("OB(O)c1ccccc1"))
-        assert score_mol_magma_asymmetric(frag_mod, mb_boron, 1, np.array([110.07]), np.array([1.0]), 123.06) is None
+        assert score_mol_magma_asymmetric(frag_mod, mb_boron, 1, np.array([110.07]), np.array([1.0]), 123.06, frag_cache=mg_cache, cache_key="BORONTEST00001") is None
         cov = compute_asymmetric_coverage(np.array([110.0714, 138.0664, 177.9999]), np.array([0.1, 0.2, 1.0]), np.array([110.0714, 138.0664]))
         assert cov["unexplained_major_intensity"] > 0.7 and cov["asymmetric_score"] < 0.0
         dedup = validate_and_dedup_top25(["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CN1C=NC2=C1C(=O)N(C)C(=O)N2C", "BAD_SMI", "CCO"])
         assert len(dedup) == 2 and canonicalize_and_key("CCO")[1] is not None
 
-        # Verify Pillar 3 soft analogue Tanimoto transfer & Pillar 4 intra-query feature extractor
+        # Verify Pillar 3 soft analogue transfer, Pillar 2 biochem derivative (+CH2 caffeine vs theophylline),
+        # Pillar 3B transductive molecular network, and Pillar 4A contrastive isomer judge!
+        caff_smi = "Cn1cnc2c1c(=O)n(C)c(=O)n2C"
+        theo_smi = "Cn1c2nc[nH]c2c(=O)n(C)c1=O"  # Theophylline = Caffeine - CH2
         ana_sc = score_candidates_by_analogues(
-            ["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "Cn1cnc2c1c(=O)[nH]c(=O)n2C", "CCCCCCCCCC"],
-            [(0.80, 6, "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "RYYVLZVUVIJVGH")],
+            [caff_smi, theo_smi, "CCCCCCCCCC"],
+            [(0.80, 6, caff_smi, "RYYVLZVUVIJVGH")],
         )
         assert np.all(np.isfinite(ana_sc)) and abs(ana_sc[0] - 0.80) < 1e-6 and ana_sc[0] > ana_sc[1] > ana_sc[2]
+
+        bio_res = score_candidates_by_biochem_derivatives(
+            [caff_smi, "CCCCCCCCCC"],
+            [(0.85, 6, theo_smi, "ZFXYFBGIUFBOJW")],
+            query_neutral_mass=caff_m,
+            min_analogue_cos=0.50,
+            min_analogue_peaks=4,
+        )
+        assert bio_res["biochem_hit"][0] == 1.0 and bio_res["biochem_mcs_score"][0] > 0.5 and bio_res["biochem_hit"][1] == 0.0
+        bio_low = score_candidates_by_biochem_derivatives(
+            [caff_smi], [(0.40, 3, theo_smi, "ZFXYFBGIUFBOJW")],
+            query_neutral_mass=caff_m, min_analogue_cos=0.50, min_analogue_peaks=4,
+        )
+        assert bio_low["biochem_hit"][0] == 0.0 and bio_low["biochem_mcs_score"][0] == 0.0
+
+        # Transductive MolNet unit test: two spectra shifted by +CH2 (14.01565 Da) with 4 shared fragment/NL peaks
+        m1 = np.array([83.0604, 110.0714, 124.0505, 138.0664, 151.0984], dtype=np.float64)
+        it1 = np.array([0.2, 0.5, 0.4, 1.0, 0.3], dtype=np.float64)
+        m2 = np.array([83.0604, 110.0714, 124.0505 + 14.01565, 138.0664 + 14.01565, 151.0984 + 14.01565], dtype=np.float64)
+        q_net = [
+            ("qA", "pos", "[M+H]+", 181.0720, m1, it1, m1[np.argsort(-it1)]),
+            ("qB", "pos", "[M+H]+", 195.0877, m2, it1, m2[np.argsort(-it1)]),
+        ]
+        nbrs = build_test_molecular_network(q_net, min_mod_cos=0.70, min_matched_peaks=4)
+        assert "qB" in nbrs and nbrs["qB"][0][0] == "qA" and nbrs["qB"][0][1] > 0.90
+        mn_prop = propagate_network_consensus("qB", [caff_smi, "CCCCCCCCCC"], nbrs, {"qA": [theo_smi]})
+        assert mn_prop[0] > mn_prop[1] and mn_prop[0] > 0.20
+
+        # Bucket-A Contrastive Isomer Judge: two exact C6H6O4S isomers (phenyl sulfate vs 4-hydroxybenzenesulfonic acid?
+        # Use same-formula C6H6O4S: phenyl hydrogen sulfate vs 2-hydroxybenzenesulfonic acid -> sulfate ester vs sulfonic!)
+        cis_sc = score_contrastive_isomers(
+            ["c1ccccc1OS(=O)(=O)O", "Oc1ccccc1S(=O)(=O)O"],
+            172.991, np.array([93.0342, 65.0391]), np.array([1.0, 0.3]),
+            top_n=5, timstof_ppm_corr=0.0,
+        )
+        assert np.all(np.isfinite(cis_sc)) and cis_sc[0] > cis_sc[1]
+
         iqf = compute_intra_query_features(np.array([3.0, 1.5, 0.5, -1.0]))
         for k_iq in ("z", "prob", "margin_top1", "margin_top2", "rank_pct"):
             assert k_iq in iqf and np.all(np.isfinite(iqf[k_iq]))
         assert abs(float(np.sum(iqf["prob"])) - 1.0) < 1e-6 and abs(float(iqf["margin_top1"][0])) < 1e-9
         assert abs(float(iqf["rank_pct"][0]) - 1.0) < 1e-9 and abs(float(iqf["rank_pct"][-1])) < 1e-9
         print(
-            f"[4/5 MAGMA+COV+ANALOGUE OK] MAGMa asym good={mg_good['asymmetric_score']:.3f} > "
-            f"unexpl_major={mg_bad['asymmetric_score']:.3f} (top5_miss={mg_bad['top5_unexplained_frac']:.2f}), "
-            f"ana_transfer={ana_sc[0]:.2f}>{ana_sc[1]:.2f}>{ana_sc[2]:.2f}"
+            f"[4/5 MAGMA+CACHE+v16 MODULES OK] MAGMa good={mg_good['asymmetric_score']:.3f} > bad={mg_bad['asymmetric_score']:.3f} | "
+            f"biochem_MCS={bio_res['biochem_mcs_score'][0]:.3f} | MolNet={mn_prop[0]:.3f}>{mn_prop[1]:.3f} | "
+            f"ContrastiveIsomer={cis_sc[0]:+.2f}>{cis_sc[1]:+.2f}"
         )
 
         # 5. Real 10-spectrum end-to-end smoke test on `data/raw/test.parquet`!

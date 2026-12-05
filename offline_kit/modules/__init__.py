@@ -8,10 +8,14 @@ from .adduct_physics import (
     precursor_mz_from_neutral,
 )
 from .analogue_transfer import scan_extlib_exact_and_analogues, score_candidates_by_analogues
+from .biochem_derivative import score_candidates_by_biochem_derivatives
+from .contrastive_isomer_judge import score_contrastive_isomers
 from .intrinsic_chemistry import (
+    coconut_lotus_membership,
     ertl_np_and_sa,
     formula_rdbe_and_np_elem,
     ionizable_polarity_score,
+    load_coconut_lotus_lookup,
     score_candidate_intrinsic,
 )
 from .magma_scorer import init_magma_engine, score_mol_magma_asymmetric
@@ -20,11 +24,14 @@ from .smiles_validation import canonicalize_and_key, validate_and_dedup_top25
 from .spectral_coverage import compute_asymmetric_coverage
 from .spectrum_prep import greedy_modified_cosine, preprocess_ms2_peaks
 from .tanimoto_consensus import calibrate_intra_query, compute_intra_query_features, tanimoto_consensus_rerank
+from .transductive_network import build_test_molecular_network, propagate_network_consensus
 
 __all__ = [
     "adduct_ppm_error",
+    "build_test_molecular_network",
     "calibrate_intra_query",
     "canonicalize_and_key",
+    "coconut_lotus_membership",
     "compute_asymmetric_coverage",
     "compute_intra_query_features",
     "ertl_np_and_sa",
@@ -34,14 +41,18 @@ __all__ = [
     "init_magma_engine",
     "ionizable_polarity_score",
     "load_adduct_catalogue",
+    "load_coconut_lotus_lookup",
     "load_neutral_loss_atlas",
     "neutral_mass_from_adduct",
     "normalize_adduct_name",
     "precursor_mz_from_neutral",
     "preprocess_ms2_peaks",
+    "propagate_network_consensus",
     "scan_extlib_exact_and_analogues",
     "score_candidate_intrinsic",
     "score_candidates_by_analogues",
+    "score_candidates_by_biochem_derivatives",
+    "score_contrastive_isomers",
     "score_mol_magma_asymmetric",
     "score_neutral_loss_specificity",
     "tanimoto_consensus_rerank",

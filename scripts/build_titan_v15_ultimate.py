@@ -1292,6 +1292,7 @@ def main() -> None:
     meta["title"] = "CASMI26 Titan v15 Ultimate"
     meta["code_file"] = out_nb.name
     meta["is_private"] = True
+    meta["machine_shape"] = "Gpu"
     meta.pop("id_no", None)
     for ds in [
         "redaelkrouchni2/casmi26-offline-science-kit",

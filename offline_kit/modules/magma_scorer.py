@@ -56,37 +56,50 @@ def score_mol_magma_asymmetric(
     major_penalty_weight: float = 1.0,
     max_heavy_atoms_mbb2: int = 40,
     max_heavy_atoms_mbb1: int = 65,
+    frag_cache: dict[tuple[str, int], object] | None = None,
+    cache_key: str | None = None,
 ) -> dict[str, float] | None:
-    """Score candidate with MAGMa 1.3 bond cleavage + asymmetric penalty on unexplained major peaks."""
-    try:
-        fe = frag_mod.FragmentEngine(
-            mol=mol_block,
-            max_broken_bonds=2,
-            max_water_losses=1,
-            ionisation_mode=int(ion_mode),
-            skip_fragmentation=False,
-            molcharge=0,
-        )
-        if not fe.accepted():
+    """Score candidate with MAGMa 1.3 bond cleavage + asymmetric penalty on unexplained major peaks.
+
+    When `frag_cache` and `cache_key` (e.g. `inchikey14`) are supplied, `FragmentEngine` bond-cleavage
+    trees are computed once per unique `(cache_key, ion_mode)` across the entire test batch.
+    """
+    ck = (str(cache_key), int(ion_mode)) if (frag_cache is not None and cache_key) else None
+    if ck is not None and ck in frag_cache:
+        fe = frag_cache[ck]
+        if fe is None:
             return None
-        if fe.natoms > max_heavy_atoms_mbb1:
-            return None
-        if fe.natoms > max_heavy_atoms_mbb2:
-            fe = frag_mod.FragmentEngine(
+    else:
+        fe = None
+        try:
+            fe_try = frag_mod.FragmentEngine(
                 mol=mol_block,
-                max_broken_bonds=1,
+                max_broken_bonds=2,
                 max_water_losses=1,
                 ionisation_mode=int(ion_mode),
                 skip_fragmentation=False,
                 molcharge=0,
             )
-            if not fe.accepted():
-                return None
-        fe.generate_fragments()
-    except (KeyError, ValueError, RuntimeError):
-        return None
-    if not hasattr(fe, "fragment_masses_np"):
-        return None
+            if fe_try.accepted() and fe_try.natoms <= max_heavy_atoms_mbb1:
+                if fe_try.natoms > max_heavy_atoms_mbb2:
+                    fe_try = frag_mod.FragmentEngine(
+                        mol=mol_block,
+                        max_broken_bonds=1,
+                        max_water_losses=1,
+                        ionisation_mode=int(ion_mode),
+                        skip_fragmentation=False,
+                        molcharge=0,
+                    )
+                if fe_try.accepted():
+                    fe_try.generate_fragments()
+                    if hasattr(fe_try, "fragment_masses_np"):
+                        fe = fe_try
+        except (KeyError, ValueError, RuntimeError):
+            fe = None
+        if ck is not None:
+            frag_cache[ck] = fe
+        if fe is None:
+            return None
 
     tot_it = float(np.sum(peaks_rel_it))
     if tot_it <= 1e-12:
