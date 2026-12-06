@@ -346,6 +346,8 @@ V16_REGIME_META_FUSION_BODY = (
 import json as _v16_json
 import math as _v16_math
 
+STRAT_WEAK_TAU = 0.825  # 0 disables; weak ESI+ group (lib_max < tau) keeps its pre-fusion list
+
 
 def _v16_joint_rerank_row(top25, z_d7, z_is, z_ok_meta, w_d7=0.32, w_is=0.16, w_ok=0.52, max_shift=3):
     """Jointly rerank Ranks 2..N anchored strictly to 0.522 rank r_0. Rank 1 STRICTLY LOCKED."""
@@ -555,12 +557,18 @@ def _v16_run_post_dreams_fusion(
     # 6. Regime-Gated CV-Calibrated Fusion (dynamically mirrors exact `feature_names`!)
     t_mg_start = _d7_time.time()
     MAGMA_TIME_BUDGET_S = 300.0
-    n_changed = n_ana_used = n_bio_used = n_mn_used = n_cis_used = 0
+    n_changed = n_ana_used = n_bio_used = n_mn_used = n_cis_used = n_strat_skipped = 0
     reg_counts = {0: 0, 1: 0, 2: 0}
     new_rows = []
     for mid, top25 in zip(sub['molecule_id'], all_rows_list):
         n = len(top25)
         if n <= 2 or mid not in q_specs or float(lib_meta.get(mid, 0.0)) >= 0.90:
+            new_rows.append(';'.join(top25))
+            continue
+        # STRAT weak-group gate (public ablation + NP panel: in the weak group the answer is rank 1 or missing,
+        # ranks 2-25 carry ~0.001 of the score, so late reranking can only add noise there).
+        if STRAT_WEAK_TAU > 0.0 and float(lib_meta.get(mid, 0.0)) < STRAT_WEAK_TAU and all(s[0] == 'pos' for s in q_specs[mid]):
+            n_strat_skipped += 1
             new_rows.append(';'.join(top25))
             continue
 
@@ -737,13 +745,13 @@ def _v16_run_post_dreams_fusion(
     print(
         f'[titan-v16] Fusion complete in {_d7_time.time()-t0:.1f}s | regime1_locked={n_regime1_locked}, '
         f'regimes={reg_counts}, magma_cache={len(magma_frag_cache)} | '
-        f'ana={n_ana_used}, bio={n_bio_used}, mn={n_mn_used}, cis={n_cis_used} | changed={n_changed}/{len(sub)}',
+        f'ana={n_ana_used}, bio={n_bio_used}, mn={n_mn_used}, cis={n_cis_used}, strat_skipped={n_strat_skipped} | changed={n_changed}/{len(sub)}',
         flush=True,
     )
     return {
         'n_regime1_locked': n_regime1_locked, 'reg_counts': reg_counts,
         'n_ana_used': n_ana_used, 'n_bio_used': n_bio_used, 'n_mn_used': n_mn_used,
-        'n_cis_used': n_cis_used, 'n_changed': n_changed, 'magma_cache_size': len(magma_frag_cache),
+        'n_cis_used': n_cis_used, 'n_strat_skipped': n_strat_skipped, 'n_changed': n_changed, 'magma_cache_size': len(magma_frag_cache),
     }
 
 
