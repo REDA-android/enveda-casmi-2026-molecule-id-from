@@ -550,7 +550,39 @@ def main() -> None:
         nb["cells"].pop()
     assert len([c for c in nb["cells"] if c["cell_type"] == "code"]) == 36
 
-    sha = patch_ref522_cell8_v16(nb, stage1_k=STAGE1_K)
+    # Exact verbatim 0.522 base: keep 5 PubChem slots & K=25 intact; only persist base_regime_meta.json in fcell_43!
+    c8_src = "".join(nb["cells"][8]["source"])
+    tree8 = ast.parse(c8_src)
+    b85_str = next(n.args[0].value for n in ast.walk(tree8) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "b85decode")
+    c8_body = lzma.decompress(base64.b85decode(b85_str)).decode("utf-8")
+    m_b64 = re.search(r"FROZEN_B64 = '([A-Za-z0-9+/=]+)'", c8_body)
+    m_sha = re.search(r"FROZEN_SHA256 = '([0-9a-f]{64})'", c8_body)
+    old_b64, old_sha = m_b64.group(1), m_sha.group(1)
+    fnb = json.loads(base64.b64decode(old_b64).decode("utf-8"))
+    f43_src = "".join(fnb["cells"][43]["source"])
+    anchor_43 = "sub.to_csv('submission.csv', index=False)"
+    meta_save = (
+        "sub.to_csv('submission.csv', index=False)\n"
+        "json.dump({str(m): float(BASE.get(m, ([], [], 0.0))[2]) for m in te.molecule_id.unique()}, "
+        "open('/kaggle/working/base_regime_meta.json', 'w'))"
+    )
+    assert f43_src.count(anchor_43) == 1
+    f43_new = f43_src.replace(anchor_43, meta_save, 1)
+    ast.parse(f43_new)
+    fnb["cells"][43]["source"] = f43_new.splitlines(keepends=True)
+    new_frozen_bytes = json.dumps(fnb, separators=(",", ":")).encode("utf-8")
+    sha = hashlib.sha256(new_frozen_bytes).hexdigest()
+    new_frozen_b64 = base64.b64encode(new_frozen_bytes).decode("ascii")
+    c8_body_new = c8_body.replace(old_sha, sha).replace(old_b64, new_frozen_b64)
+    c8_body_bytes = c8_body_new.encode("utf-8")
+    new_c8_hash = hashlib.sha256(c8_body_bytes).hexdigest()
+    new_b85 = base64.b85encode(lzma.compress(c8_body_bytes, preset=6)).decode("ascii")
+    m_old_c8_hash = re.search(r"== '([0-9a-f]{64})'", c8_src)
+    c8_src_new = c8_src.replace(b85_str, new_b85).replace(m_old_c8_hash.group(1), new_c8_hash)
+    verify_ns = {}
+    exec(c8_src_new.split("exec(")[0], verify_ns)
+    assert hashlib.sha256(verify_ns["_v66ag_body"]).hexdigest() == new_c8_hash
+    nb["cells"][8]["source"] = c8_src_new.splitlines(keepends=True)
 
     c38_src = "".join(nb["cells"][-1]["source"])
     anchor = "            _FW['site'] = os.path.exists(os.path.join(_FW_SITE, '.ice_site_ok'))"
@@ -560,8 +592,8 @@ def main() -> None:
     nb["cells"][-1]["source"] = c38_src.splitlines(keepends=True)
 
     nb["cells"][0]["source"] = [
-        f"# CASMI26 TITAN v17 DREAMS-UNION + STRAT + v16 (Fast K={STAGE1_K} + 725k DreaMS Pool Union + MolNet/Biochem)\n",
-        f"Exact verbatim 0.522 base (fast K={STAGE1_K} ICE/GL) + extlib-646k + Guarded DreaMS Block-Cosine Pool Union (725,567 mols, lib_max < 0.90 ONLY, strict InChIKey14 dedup before Top-25) + v16 CV Meta-Fusion (STRAT tau=0.825, Transductive MolNet, Gated Biochem, 0 popularity).\n",
+        f"# CASMI26 TITAN v17 CLEAN-UNION (Exact 0.522 Base 5-Slots K={STAGE1_K} + extlib-646k + Guarded 725k DreaMS Pool Union)\n",
+        "Exact verbatim 0.522 base (NO 12-slot mutation, NO v15/v16 meta-fusion regression) + extlib-646k exact/analogues + Guarded DreaMS Block-Cosine Pool Union (725,567 mols, lib_max < 0.90 ONLY, strict InChIKey14 dedup before Top-25, 0 popularity).\n",
     ]
     nb["cells"].insert(1, {
         "cell_type": "code",
@@ -586,14 +618,6 @@ def main() -> None:
         "metadata": {},
         "outputs": [],
         "source": dreams_union_cell.splitlines(keepends=True),
-    })
-    nb["cells"].append({
-        "cell_type": "code",
-        "execution_count": None,
-        "id": "titan_v17_regime_meta_fusion_cell",
-        "metadata": {},
-        "outputs": [],
-        "source": V16_FUSION_CELL.splitlines(keepends=True),
     })
 
     out_dir = REPO_ROOT / "kaggle/casmi-titan-v17-dreams-union"
