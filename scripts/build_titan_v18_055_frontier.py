@@ -49,6 +49,7 @@ from offline_kit.modules import (
     compute_rank_stability_features,
     deisotope_ms2_peaks,
     detect_isotope_m2_signature,
+    extract_p2p_nl_obs,
     merge_multi_ce_spectra,
     merge_multi_ce_with_repro,
     score_adduct_chemical_prior,
@@ -56,6 +57,7 @@ from offline_kit.modules import (
     score_candidates_by_analogues_n12,
     score_contrastive_isomers,
     score_multi_ce_consistency,
+    score_p2p_nl_diffs,
     score_subformula_feasibility,
     spectral_entropy,
     spectral_entropy_similarity,
@@ -92,6 +94,9 @@ REQUIRED_V18_DATASETS = [
     "n10705013/casmi26-align-train-inputs-1014",
     "develuse/casmi26-ultrams-head-20261206",
     "aideesis/casmi26-dn-model-v1",
+]
+OPTIONAL_V18_DATASETS = [
+    "ahmedberatozer/casmi26-fiora-os-v1",
 ]
 FORBIDDEN_DATASETS = {
     "ahmedberatozer/casmi26-iceberg",
@@ -445,12 +450,16 @@ def _v18_failfast_preflight(input_root='/kaggle/input', force_no_rdkit=False):
             flush=True,
         )
 
+    fi_hits = sorted(ir.rglob('fiora_score.py'), key=lambda p: len(str(p)))
+    fi_state = sorted(ir.rglob('fiora_OS_v1.0.0_state.pt'), key=lambda p: len(str(p)))
+    fiora_tag = f'FIORA({{fi_hits[0].parent.name}})' if (fi_hits and fi_state) else 'FIORA=absent'
+
     dev = 'cuda' if _v18_th.cuda.is_available() else 'cpu'
     _v18_gc.collect()
     print(
         f'[TITAN v18 PREFLIGHT PASS in {{_v18_time.time()-t0:.1f}}s] dev={{dev}} | rdkit={{rdkit_ready}} | '
         f'LeverA=DreaMS725k | LeverB=UltraMS({{uhead_hits[0].name}}) | LeverC=DeNovo({{dn_hits[0].name}}) | '
-        f'v18_weights({{n_f}}f,0-pop) READY!',
+        f'{{fiora_tag}} | v18_weights({{n_f}}f,0-pop) READY!',
         flush=True,
     )
 
@@ -473,7 +482,7 @@ DREAMS_UNION_LIB_LOCK = 0.90
 _V17_DREAMS_BKP_B64 = {bkp_b64!r}
 
 
-def _v18_rrf_union_dedup(cands, chain_cos, extra_smis, okm, top_n=25):
+def _v18_rrf_union_dedup(cands, chain_cos, extra_smis, okm, top_n=25, lock_rank1=False):
     """Merge chain shortlist and DreaMS-Union pool via RRF (`K=8, KC=5, W=0.6`), tautomer-deduped before Top-25."""
     import numpy as _du_np
 
@@ -504,7 +513,10 @@ def _v18_rrf_union_dedup(cands, chain_cos, extra_smis, okm, top_n=25):
             score_at[tk] = (float(DREAMS_UNION_W / (DREAMS_UNION_KC + p)), smi)
 
     ranked_raw = [pair[1] for pair in sorted(score_at.values(), key=lambda x: -x[0])]
-    deduped = okm.validate_and_dedup_top25(ranked_raw, top_n=top_n, lock_rank1=False)
+    if lock_rank1 and cands[0]:
+        r1_tk = okm.tautomer_metric_key(cands[0]) or cands[0]
+        ranked_raw = [cands[0]] + [s for s in ranked_raw if (okm.tautomer_metric_key(s) or s) != r1_tk]
+    deduped = okm.validate_and_dedup_top25(ranked_raw, top_n=top_n, lock_rank1=bool(lock_rank1))
     return deduped, cos_at
 
 
@@ -829,7 +841,9 @@ def _apply_v18_lever_a_dreams_union():
             extra_smis.append(s_w)
             if len(extra_r) >= DREAMS_UNION_TOPN:
                 break
-        out, cos_at = _v18_rrf_union_dedup(cands, chain_cos, extra_smis, okm, top_n=DREAMS_UNION_TOPN)
+        out, cos_at = _v18_rrf_union_dedup(
+            cands, chain_cos, extra_smis, okm, top_n=DREAMS_UNION_TOPN, lock_rank1=(eff_lib >= 0.82)
+        )
         for smi_e, r_e in zip(extra_smis, extra_r):
             tk_e = pool_tkey_cache.get(int(r_e)) or okm.tautomer_metric_key(smi_e)
             if tk_e:
@@ -1473,11 +1487,66 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
     except Exception:
         magma_eng = None
 
-    def _v18_lookup_mol_scores(mol_id_s, raw_dict, cand_list):
+    # Optional FIORA OS v1.0.0 forward GNN MS/MS scoring (Phase 3.1: +0.0999 overall / +0.1127 [M-H]- ICE-blind!)
+    fiora_out = {{}}
+    fiora_cache_p = root / 'v18_fiora_scores.json'
+    if fiora_cache_p.is_file():
+        try:
+            fiora_out = json.loads(fiora_cache_p.read_text(encoding='utf-8'))
+        except Exception:
+            fiora_out = {{}}
+    else:
+        fi_hits = sorted(in_root.rglob('fiora_score.py'), key=lambda p: len(str(p)))
+        if fi_hits and all_rows_cands:
+            try:
+                fiora_cfg = v18_cfg.get('fiora_os_v1', {{}})
+                fiora_lock = float(fiora_cfg.get('lib_max_lock', v18_cfg['lever_b_ultrams_uhead']['lib_max_lock']))
+                fiora_budget = float(fiora_cfg.get('budget_s', 600.0))
+                neg_mids, pos_mids, f_cands_map = [], [], {{}}
+                sup_neg = {{'[M-H]-', '[M]-'}}
+                sup_pos = {{'[M+H]+', '[M]+'}}
+                for mid_f, c_list_f in all_rows_cands.items():
+                    if len(c_list_f) < 2:
+                        continue
+                    eff_l_f = max(float(lib_meta.get(mid_f, 0.0)), float(extlib_exact_meta.get(mid_f, 0.0)))
+                    if eff_l_f >= fiora_lock:
+                        continue
+                    adds_f = set(q_observed_adducts.get(mid_f, []))
+                    if adds_f & sup_neg:
+                        neg_mids.append(mid_f)
+                        f_cands_map[mid_f] = c_list_f[:25]
+                    elif adds_f & sup_pos:
+                        pos_mids.append(mid_f)
+                        f_cands_map[mid_f] = c_list_f[:25]
+                ordered_f_cands = {{m_k: f_cands_map[m_k] for m_k in (neg_mids + pos_mids)}}
+                if ordered_f_cands:
+                    import sys as _f_sys
+                    fi_dir = str(fi_hits[0].parent)
+                    if fi_dir not in _f_sys.path:
+                        _f_sys.path.insert(0, fi_dir)
+                    import fiora_score as _fs
+                    _f_dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+                    _fs.setup(device=_f_dev)
+                    fiora_out = _fs.score_candidates(
+                        te,
+                        ordered_f_cands,
+                        max_cands=25,
+                        log_every=25,
+                        deadline=time.time() + fiora_budget,
+                        checkpoint_path=str(fiora_cache_p),
+                    ) or {{}}
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    gc.collect()
+            except Exception as _fiora_err:
+                print(f'[titan-v18 FIORA] skipped gracefully: {{_fiora_err}}', flush=True)
+                fiora_out = {{}}
+
+    def _v18_lookup_mol_raw_and_z(mol_id_s, raw_dict, cand_list):
         m_raw = raw_dict.get(mol_id_s)
         n_c = len(cand_list)
         if not isinstance(m_raw, dict) or not m_raw or n_c == 0:
-            return _bnp.zeros(n_c, dtype=_bnp.float64)
+            return _bnp.zeros(n_c, dtype=_bnp.float64), _bnp.zeros(n_c, dtype=_bnp.float64)
         tk_lut = {{}}
         for ks, vs in m_raw.items():
             if vs is None:
@@ -1500,9 +1569,16 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             if v_hit is not None:
                 arr[idx_c] = float(v_hit)
                 msk[idx_c] = True
-        if int(_bnp.sum(msk)) >= 2 and float(_bnp.ptp(arr[msk])) > 1e-8:
-            return okm.compute_intra_query_features(arr, msk)['z']
-        return _bnp.zeros(n_c, dtype=_bnp.float64)
+        raw_out = _bnp.where(msk, _bnp.clip(arr, 0.0, 1.0), 0.0)
+        z_out = (
+            okm.compute_intra_query_features(arr, msk)['z']
+            if int(_bnp.sum(msk)) >= 2 and float(_bnp.ptp(arr[msk])) > 1e-8
+            else _bnp.zeros(n_c, dtype=_bnp.float64)
+        )
+        return raw_out, z_out
+
+    def _v18_lookup_mol_scores(mol_id_s, raw_dict, cand_list):
+        return _v18_lookup_mol_raw_and_z(mol_id_s, raw_dict, cand_list)[1]
 
     subform_gate = {{}}
     n_locked = n_scored = n_changed = n_r1_unlocked = 0
@@ -1704,6 +1780,13 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                 )
             except Exception:
                 pass
+        p2p_obs = okm.extract_p2p_nl_obs(merged_mz, merged_it, top_n=20, tol_da=0.012)
+        p2p_raw_vec = _bnp.asarray(
+            [float(okm.score_p2p_nl_diffs(mol_cache.get(s) or s, p2p_obs)) for s in cands] if p2p_obs else [0.0] * n,
+            dtype=_bnp.float64,
+        )
+        p2p_nl_z = _v18_zscore(p2p_raw_vec) if float(_bnp.ptp(p2p_raw_vec)) > 1e-8 else _bnp.zeros(n, dtype=_bnp.float64)
+        p2p_nl_raw = _bnp.clip(_bnp.nan_to_num(p2p_raw_vec, nan=0.0), -3.0, 3.0)
         iso_m2 = okm.compute_isotope_m2_match(cands, m2_strength)
 
         # 2b. Topological <=2-bond Cleavage EvidenceRank + Ring RDA + Complementary Pairs / Entropy
@@ -1763,10 +1846,23 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         d7_csi_z = _v18_zscore(d7_csi) if float(_bnp.ptp(d7_csi)) > 1e-8 else _bnp.zeros(n, dtype=_bnp.float64)
         d7_clip_z = _v18_zscore(d7_cl) if float(_bnp.ptp(d7_cl)) > 1e-8 else _bnp.zeros(n, dtype=_bnp.float64)
 
-        # 5. ISDB v5.0 (`isdb_cos_z`, `isdb_ent_sim`)
+        # 5. ISDB v5.0 (`isdb_cos_z`, `isdb_ent_sim`) with preprocessed drift-corrected query peaks
         isdb_cos = _bnp.zeros(n, dtype=_bnp.float64)
         isdb_ent = _bnp.zeros(n, dtype=_bnp.float64)
         if isdb_lut:
+            isdb_q_prep = []
+            for g_rec in q_adduct_groups.get(mol, {{}}).values():
+                pol_g = 'neg' if g_rec['ion_mode'] < 0 else 'pos'
+                drift_g = -1.5 if g_rec['is_tims'] else 0.0
+                pmz_g = float(g_rec['pmz_list'][0])
+                pmz_g_cal = pmz_g * (1.0 + drift_g * 1e-6)
+                prep_specs = []
+                for qm_g, qi_g in g_rec['specs'][:2]:
+                    cm_g, ci_g = okm.preprocess_ms2_peaks(qm_g, qi_g, pmz_g, timstof_ppm_corr=drift_g, max_peaks=48)
+                    if len(cm_g) > 0:
+                        prep_specs.append((cm_g, ci_g))
+                if prep_specs:
+                    isdb_q_prep.append((pol_g, pmz_g_cal, prep_specs))
             for k, smi in enumerate(cands):
                 ik_c = ik14_cache.get(smi, '')
                 tk_c = tk_cache.get(smi, '')
@@ -1774,15 +1870,14 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                     continue
                 best_c = 0.0
                 best_e = 0.0
-                for g_rec in q_adduct_groups.get(mol, {{}}).values():
-                    pol_g = 'neg' if g_rec['ion_mode'] < 0 else 'pos'
+                for pol_g, pmz_g_cal, prep_specs in isdb_q_prep:
                     ref = isdb_lut.get((ik_c, pol_g)) if ik_c else None
                     if ref is None and tk_c:
                         ref = isdb_lut.get((tk_c, pol_g))
                     if ref is not None:
-                        for qm_g, qi_g in g_rec['specs'][:2]:
-                            best_c = max(best_c, _v18_isdb_weighted_cosine(qm_g, qi_g, ref[0], ref[1], g_rec['pmz_list'][0]))
-                            best_e = max(best_e, float(okm.spectral_entropy_similarity(qm_g, qi_g, ref[0], ref[1])))
+                        for cm_g, ci_g in prep_specs:
+                            best_c = max(best_c, _v18_isdb_weighted_cosine(cm_g, ci_g, ref[0], ref[1], pmz_g_cal))
+                            best_e = max(best_e, float(okm.spectral_entropy_similarity(cm_g, ci_g, ref[0], ref[1])))
                 isdb_cos[k] = best_c
                 isdb_ent[k] = best_e
         isdb_cos_z = _v18_zscore(isdb_cos) if float(_bnp.max(isdb_cos)) > 1e-8 else _bnp.zeros(n, dtype=_bnp.float64)
@@ -1857,9 +1952,10 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             else _bnp.zeros(n, dtype=_bnp.float64)
         )
 
-        # 7b. Same-run ICEBERG, GLACIER, and Analog LGB consensus (zero extra datasets)
+        # 7b. Same-run ICEBERG, GLACIER, FIORA OS v1.0.0, and Analog LGB consensus
         ice_cos_z = _v18_lookup_mol_scores(mol, ice_out, cands)
         gl_cos_z = _v18_lookup_mol_scores(mol, gl_out, cands)
+        fiora_raw_vec, fiora_cos_z = _v18_lookup_mol_raw_and_z(mol, fiora_out, cands)
         algb_raw = _bnp.zeros(n, dtype=_bnp.float64)
         algb_mask = _bnp.zeros(n, dtype=bool)
         ac_entry = ana_cands_meta.get(mol)
@@ -1915,7 +2011,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             else _bnp.zeros(n, dtype=_bnp.float64)
         )
         eng_agree_raw = ev_rr_vec + 0.35 * (
-            0.40 * _bnp.tanh(ice_cos_z) + 0.35 * _bnp.tanh(gl_cos_z) + 0.25 * _bnp.tanh(analog_lgb_z)
+            0.35 * _bnp.tanh(ice_cos_z) + 0.30 * _bnp.tanh(gl_cos_z) + 0.20 * _bnp.tanh(fiora_cos_z) + 0.15 * _bnp.tanh(analog_lgb_z)
         )
         base_engine_agree_z = (
             _v18_zscore(eng_agree_raw)
@@ -1923,7 +2019,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             else _bnp.zeros(n, dtype=_bnp.float64)
         )
 
-        # 8. Real multi-CE spectral entropy consistency + ISDB entropy
+        # 8. Real multi-CE spectral entropy consistency + ISDB/FIORA entropy
         ent_sim = _bnp.zeros(n, dtype=_bnp.float64)
         if len(rec['specs']) >= 2 and len(merged_mz) > 0:
             r0_m, r0_i = rec['specs'][0]
@@ -1931,6 +2027,8 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             ent_sim = _bnp.clip(base_ent * (0.4 + 0.6 * sub_scores), 0.0, 1.0)
         if float(_bnp.max(isdb_ent)) > 0.0:
             ent_sim = _bnp.maximum(ent_sim, isdb_ent)
+        if float(_bnp.max(fiora_raw_vec)) > 0.0:
+            ent_sim = _bnp.maximum(ent_sim, fiora_raw_vec)
 
         # 9. MAGMa fragment score (300s global budget, up to 15 candidates)
         mg_raw = _bnp.zeros(n, dtype=_bnp.float64)
@@ -1966,7 +2064,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         except Exception:
             tan_z = _bnp.zeros(n, dtype=_bnp.float64)
         try:
-            expert_prior_tan = 0.40 * _v18_zscore(base_inv) + 0.25 * u_z + 0.20 * dreams_z + 0.15 * _v18_zscore(sub_scores)
+            expert_prior_tan = 0.35 * _v18_zscore(base_inv) + 0.25 * u_z + 0.15 * dreams_z + 0.15 * fiora_cos_z + 0.10 * _v18_zscore(sub_scores)
             _, tan_exp_raw = okm.tanimoto_consensus_rerank(cands, expert_prior_tan, lock_rank1=False)
             tan_expert_cons_z = _v18_zscore(tan_exp_raw)
         except Exception:
@@ -1988,10 +2086,14 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             expert_cols.append(_v18_zscore(mg_raw))
         if float(_bnp.ptp(cis_raw)) > 1e-6:
             expert_cols.append(_bnp.clip(cis_raw, -3.0, 3.0))
+        if float(_bnp.ptp(p2p_nl_z)) > 1e-6:
+            expert_cols.append(p2p_nl_z)
         if float(_bnp.ptp(ice_cos_z)) > 1e-6:
             expert_cols.append(ice_cos_z)
         if float(_bnp.ptp(gl_cos_z)) > 1e-6:
             expert_cols.append(gl_cos_z)
+        if float(_bnp.ptp(fiora_cos_z)) > 1e-6:
+            expert_cols.append(fiora_cos_z)
         if float(_bnp.ptp(analog_lgb_z)) > 1e-6:
             expert_cols.append(analog_lgb_z)
         if float(_bnp.ptp(multi_adduct_z)) > 1e-6:
@@ -2009,9 +2111,13 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         # 11b. 5-Family Geometric Rank-Product Consensus (Base, Neural, In-Silico Frag, Spectral/Analog, Physics)
         fam_base = _v18_zscore(base_inv) + 0.5 * base_engine_agree_z
         fam_neur = 0.35 * u_z + 0.25 * dreams_z + 0.20 * (0.7 * d7_csi_z + 0.3 * d7_clip_z) + 0.20 * vt_neural_z
-        fam_frag = 0.30 * ice_cos_z + 0.30 * gl_cos_z + 0.25 * frag_ev_z + 0.15 * (_v18_zscore(mg_raw) if float(_bnp.max(_bnp.abs(mg_raw))) > 1e-6 else _bnp.zeros(n, dtype=_bnp.float64))
+        mag_z = _v18_zscore(mg_raw) if float(_bnp.max(_bnp.abs(mg_raw))) > 1e-6 else _bnp.zeros(n, dtype=_bnp.float64)
+        if float(_bnp.ptp(fiora_cos_z)) > 1e-6:
+            fam_frag = 0.25 * ice_cos_z + 0.25 * gl_cos_z + 0.30 * fiora_cos_z + 0.12 * frag_ev_z + 0.08 * mag_z
+        else:
+            fam_frag = 0.30 * ice_cos_z + 0.30 * gl_cos_z + 0.25 * frag_ev_z + 0.15 * mag_z
         fam_spec = 0.35 * _v18_zscore(ana_vec) + 0.20 * ana_n12_cons_z + 0.20 * isdb_cos_z + 0.15 * _v18_zscore(mn_vec) + 0.10 * dreams_molnet_z
-        fam_phys = 0.40 * _v18_zscore(sub_scores) + 0.25 * _v18_zscore(mce_cons) + 0.20 * cis_z + 0.15 * _v18_zscore(multi_adduct_ppm_gauss)
+        fam_phys = 0.35 * _v18_zscore(sub_scores) + 0.22 * _v18_zscore(mce_cons) + 0.18 * cis_z + 0.13 * p2p_nl_z + 0.12 * _v18_zscore(multi_adduct_ppm_gauss)
         family_rank_prod_z = okm.compute_family_rank_product([fam_base, fam_neur, fam_frag, fam_spec, fam_phys])
 
         regime = 'sparse' if len(merged_mz) < 6 else ('rich_neg' if ion_mode_int < 0 else 'rich_pos')
@@ -2073,6 +2179,10 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             'multi_adduct_ppm_gauss': _bnp.nan_to_num(multi_adduct_ppm_gauss, nan=0.0),
             'tan_expert_cons_z': tan_expert_cons_z,
             'family_rank_prod_z': family_rank_prod_z,
+            'fiora_cos_z': fiora_cos_z,
+            'fiora_raw': _bnp.nan_to_num(fiora_raw_vec, nan=0.0),
+            'p2p_nl_z': p2p_nl_z,
+            'p2p_nl_raw': p2p_nl_raw,
         }}
         combined_deltas = score_v18_frontier_features(feat_dict, regime=regime, weights_cfg=v18_cfg)
         assert _bnp.all(_bnp.isfinite(combined_deltas)), f'Non-finite Lever B delta for {{mol}}'
@@ -2121,8 +2231,8 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
     shutil.copyfile(sub_p, root / 'submission_pre_v18_ultrams.csv')
     os.replace(tmp_p, sub_p)
     print(
-        f'[titan-v18 Lever B UltraMS+Stability] Done in {{time.time()-t0:.1f}}s | '
-        f'uhead_mode={{u_scorer.mode}} | d7={{len(q_fp_logits)}} | isdb={{len(isdb_lut)}} | '
+        f'[titan-v18 Lever B UltraMS+FIORA+Stability] Done in {{time.time()-t0:.1f}}s | '
+        f'uhead_mode={{u_scorer.mode}} | fiora={{len(fiora_out)}} | d7={{len(q_fp_logits)}} | isdb={{len(isdb_lut)}} | '
         f'locked={{n_locked}} | scored={{n_scored}} | changed={{n_changed}} | r1_unlocked={{n_r1_unlocked}}',
         flush=True,
     )
@@ -2357,23 +2467,29 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
                 timstof_ppm_corr=0.0,
                 max_candidates=16,
             )
-            if feasible and u_scorer is not None and u_scorer.is_ready and len(feasible) >= 2:
-                _, u_z_c = u_scorer.score_candidates(
-                    [x['smiles'] for x in feasible],
-                    precursor_mz=pmz_cal,
-                    ms2_mzs=m_mz,
-                    ms2_intens=m_it,
-                    ion_mode=ion_int,
-                    is_timstof=bool(rec['is_tims']),
-                    timstof_ppm_corr=0.0,
-                )
+            if feasible and len(feasible) >= 2:
+                p2p_obs_c = okm.extract_p2p_nl_obs(m_mz, m_it, top_n=20, tol_da=0.012)
+                if u_scorer is not None and u_scorer.is_ready:
+                    _, u_z_c = u_scorer.score_candidates(
+                        [x['smiles'] for x in feasible],
+                        precursor_mz=pmz_cal,
+                        ms2_mzs=m_mz,
+                        ms2_intens=m_it,
+                        ion_mode=ion_int,
+                        is_timstof=bool(rec['is_tims']),
+                        timstof_ppm_corr=0.0,
+                    )
+                else:
+                    u_z_c = _cnp.zeros(len(feasible), dtype=_cnp.float64)
                 for row_f, uz_v in zip(feasible, u_z_c):
                     acp_f = float(row_f.get('adduct_chem_prior', okm.score_adduct_chemical_prior(row_f['smiles'], [rec['add']])))
+                    p2p_f = float(okm.score_p2p_nl_diffs(row_f['smiles'], p2p_obs_c)) if p2p_obs_c else 0.0
                     row_f['_comb'] = (
                         0.75 * float(row_f['subform_score'])
                         + 0.35 * float(row_f.get('frag_ev_asym', 0.0))
                         + 0.15 * float(uz_v)
                         + 0.10 * acp_f
+                        + 0.08 * p2p_f
                         - 0.005 * float(row_f['ppm_error'])
                     )
                 feasible.sort(key=lambda r: (-r['_comb'], r['ppm_error']))
@@ -2428,6 +2544,8 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
     ds = set(meta["dataset_sources"])
     for req in REQUIRED_V18_DATASETS:
         assert req in ds, f"Missing required v18 dataset: {req}"
+    for opt in OPTIONAL_V18_DATASETS:
+        assert opt in ds, f"Missing v18 FIORA dataset: {opt}"
     assert not (ds & FORBIDDEN_DATASETS), f"Forbidden datasets present: {ds & FORBIDDEN_DATASETS}"
 
     # 2. Verify AST syntax of every code cell
@@ -2445,9 +2563,9 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
     socket.socket.connect = _blocked  # type: ignore[assignment]
     socket.create_connection = _blocked  # type: ignore[assignment]
     try:
-        # Weights sanity (57 features, 0-pop, non-negative ertl_np_z, 0 NaNs)
+        # Weights sanity (61 features, 0-pop, non-negative ertl_np_z, 0 NaNs)
         cfg = load_v18_frontier_weights()
-        assert len(cfg["feature_names"]) == 57
+        assert len(cfg["feature_names"]) == 61
         for new_f in (
             "frag_ev_z",
             "frag_ev_asym",
@@ -2466,20 +2584,24 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
             "multi_adduct_ppm_gauss",
             "tan_expert_cons_z",
             "family_rank_prod_z",
+            "fiora_cos_z",
+            "fiora_raw",
+            "p2p_nl_z",
+            "p2p_nl_raw",
         ):
             assert new_f in cfg["feature_names"], f"Missing {new_f} in v18_frontier_weights.json"
         assert cfg["preserve_base_slots"] == [2, 4, 6, 8, 10]
         assert cfg["preserve_base_top_k"] == 25
         np_idx = cfg["feature_names"].index("ertl_np_z")
         for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
-            assert len(cfg[wk]) == 57
+            assert len(cfg[wk]) == 61
             assert float(cfg[wk][np_idx]) >= 0.0
 
         # Verify Cell 40 uses _v18_mount_offline_kit, adduct-diverse 4-spectrum scan, Analog N12 ([:12]), and extlib_exact_meta
         c40_src = "".join(nb["cells"][-4].get("source", []))
         assert "_v18_mount_offline_kit()" in c40_src and "grp.head(4)" in c40_src and "_add_occ" in c40_src and "top_k_analogues=12" in c40_src and ")[:12]" in c40_src and "extlib_exact_meta.json" in c40_src
 
-        # Synthetic offline test of Lever A (RRF union + tautomer dedup + lib_max>=0.90 lock)
+        # Synthetic offline test of Lever A (RRF union + tautomer dedup + lib_max>=0.82 Rank-1 lock)
         class _DummyOKM:
             tautomer_metric_key = staticmethod(tautomer_metric_key)
             validate_and_dedup_top25 = staticmethod(validate_and_dedup_top25)
@@ -2497,8 +2619,23 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
         tkeys_a = [tautomer_metric_key(s) for s in dedup_res]
         assert len(tkeys_a) == len(set(tkeys_a)) and len(dedup_res) <= 25
         assert "Cn1cnc2c1c(=O)n(C)c(=O)n2C" in dedup_res
+        locked_a, _ = ns["_v18_rrf_union_dedup"](
+            ["CC(=O)Oc1ccccc1C(=O)O", "CC(=O)Nc1ccc(O)cc1"],
+            [0.10, 0.90],
+            ["Cn1cnc2c1c(=O)n(C)c(=O)n2C"],
+            _DummyOKM(),
+            top_n=25,
+            lock_rank1=True,
+        )
+        assert locked_a[0] == "CC(=O)Oc1ccccc1C(=O)O", f"Lever A lock_rank1=True moved Rank-1: {locked_a}"
 
-        # Synthetic offline test of EvidenceRank isomer separation, Ring-RDA pairs, deisotoping, M+2 halogen detection, & adduct prior
+        # Synthetic offline test of Phase 2 peak_diff_nl + EvidenceRank + deisotoping + M+2 + adduct prior
+        p2p_obs = extract_p2p_nl_obs(np.array([449.108, 287.055, 153.018]), np.array([0.8, 1.0, 0.5]))
+        assert "hexose" in p2p_obs, f"Expected hexose 162.0528 Da p2p diff: {p2p_obs}"
+        s_hex = score_p2p_nl_diffs("O=c1c(O[C@@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)c(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", p2p_obs)
+        s_no_hex = score_p2p_nl_diffs("O=c1c(O)c(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", p2p_obs)
+        assert s_hex > s_no_hex, f"peak_diff_nl must favor hexoside over aglycone: {s_hex} vs {s_no_hex}"
+
         fe_eb = score_bond_cleavage_evidence(
             "O=C(OCC)c1ccccc1",
             precursor_mz=151.0754,
@@ -2629,6 +2766,10 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
                 "base_engine_agree_z": np.zeros(4, dtype=np.float64),
                 "multi_ce_consistency": np.array(mce_v, dtype=np.float64),
                 "family_rank_prod_z": fam_rp,
+                "fiora_cos_z": np.zeros(4, dtype=np.float64),
+                "fiora_raw": np.zeros(4, dtype=np.float64),
+                "p2p_nl_z": np.zeros(4, dtype=np.float64),
+                "p2p_nl_raw": np.zeros(4, dtype=np.float64),
             }
             deltas = score_v18_frontier_features(fdict, regime="rich_pos", weights_cfg=cfg)
             assert np.all(np.isfinite(deltas))
@@ -2695,9 +2836,9 @@ def build_titan_v18_frontier() -> None:
     header_md = _md_cell(
         "# CASMI26 TITAN v18 0.55+ FRONTIER\n"
         "- **Base**: Exact `0.522` Base (`fcell_26` 5 PubChem slots `[2, 4, 6, 8, 10]`, `K=25`, Py3.13 shim, zero popularity leakage).\n"
-        "- **Lever A**: Guarded DreaMS 725k Block-Cosine Pool Union (`casmi26-align-weights-1011` + `casmi26-align-train-inputs-1014`, `lib_max < 0.90`, centered mass window, RRF `K=8, KC=5, W=0.6`, `tautomer_metric_key` dedup).\n"
-        "- **Lever B**: UltraMS U-head CPU fp32 (`develuse/casmi26-ultrams-head-20261206`, `uhead.pt`, `tims_w=3.0` / `-1.5 ppm`, multi-adduct) + `v18_frontier_weights.json` (57 zero-pop features incl. orthogonal 5-family `family_rank_prod_z`, DreaMS v7-E2E + test-vs-test MolNet `dreams_molnet_z`, ISDB v5.0, Contrastive Isomer Judge w/ C-glycoside, N-oxide & conjugate ions, <=2-bond + Ring-RDA cleavage EvidenceRank w/ `frag_ev_comp_cov`, `multi_adduct_ppm_gauss`, `tan_expert_cons_z`, M+2 halogen/sulfur isotope match, Analog N12 cosine-sq consensus, multi-tower VT neural, base engine agreement, multi-CE Spectral Parallax consistency, ICEBERG/GLACIER/Analog consensus) + tie-safe Leave-One-Expert-Out rank stability + `support_gated_rerank`.\n"
-        "- **Lever C**: Targeted Class-3 De Novo (`aideesis/casmi26-dn-model-v1`, `dnv1_best.pt` + 58 NP/biochemical transforms incl. 2-step conjugates, MolNet/DreaMS test-nbr seeds, & GEMS regioisomer synthesis ranked by EvidenceRank + UltraMS + adduct prior) triggered ONLY when `lib_max < 0.70` AND Rank-1 `unexplained_major > 0.50`, mass-feasible `<= 12 ppm`, injected at `rank3+` / tail.\n"
+        "- **Lever A**: Guarded DreaMS 725k Block-Cosine Pool Union (`casmi26-align-weights-1011` + `casmi26-align-train-inputs-1014`, `lib_max < 0.90`, Rank-1 safe on `0.82 <= lib_max < 0.90`, centered mass window, RRF `K=8, KC=5, W=0.6`, `tautomer_metric_key` dedup).\n"
+        "- **Lever B**: UltraMS U-head CPU fp32 (`develuse/casmi26-ultrams-head-20261206`, `uhead.pt`, `tims_w=3.0` / `-1.5 ppm`, multi-adduct) + **FIORA OS v1.0.0** (`ahmedberatozer/casmi26-fiora-os-v1`, `+0.1127` on `[M-H]-` ICE-blind) + `v18_frontier_weights.json` (61 zero-pop features incl. `fiora_cos_z`, Phase-2 `p2p_nl_z`, orthogonal 5-family `family_rank_prod_z`, DreaMS v7-E2E + test-vs-test MolNet `dreams_molnet_z`, ISDB v5.0, Contrastive Isomer Judge w/ C-glycoside, N-oxide & conjugate ions, <=2-bond + Ring-RDA cleavage EvidenceRank w/ `frag_ev_comp_cov`, `multi_adduct_ppm_gauss`, `tan_expert_cons_z`, M+2 halogen/sulfur isotope match, Analog N12 cosine-sq consensus, multi-tower VT neural, base engine agreement, multi-CE Spectral Parallax consistency, ICEBERG/GLACIER/Analog consensus) + tie-safe Leave-One-Expert-Out rank stability + `support_gated_rerank`.\n"
+        "- **Lever C**: Targeted Class-3 De Novo (`aideesis/casmi26-dn-model-v1`, `dnv1_best.pt` + 58 NP/biochemical transforms incl. 2-step conjugates, MolNet/DreaMS test-nbr seeds, & GEMS regioisomer synthesis ranked by EvidenceRank + UltraMS + p2p_nl + adduct prior) triggered ONLY when `lib_max < 0.70` AND Rank-1 `unexplained_major > 0.50`, mass-feasible `<= 12 ppm`, injected at `rank3+` / tail.\n"
     )
 
     cells = [
@@ -2725,7 +2866,7 @@ def build_titan_v18_frontier() -> None:
     km["code_file"] = NB_OUT.name
     km["enable_internet"] = False
     merged_ds = [d for d in v17_ds if d not in FORBIDDEN_DATASETS]
-    for req in REQUIRED_V18_DATASETS:
+    for req in REQUIRED_V18_DATASETS + OPTIONAL_V18_DATASETS:
         if req not in merged_ds:
             merged_ds.append(req)
     km["dataset_sources"] = merged_ds

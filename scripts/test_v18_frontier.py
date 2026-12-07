@@ -148,6 +148,7 @@ def main() -> None:
             "n10705013/casmi26-align-train-inputs-1014",
             "develuse/casmi26-ultrams-head-20261206",
             "aideesis/casmi26-dn-model-v1",
+            "ahmedberatozer/casmi26-fiora-os-v1",
         ):
             assert req_ds in kmeta["dataset_sources"], f"Missing dataset {req_ds}"
 
@@ -175,6 +176,15 @@ def main() -> None:
         )
         tk_a = [tautomer_metric_key(s) for s in res_a]
         assert len(tk_a) == len(set(tk_a)) and len(res_a) == 3 and all(np.isfinite(list(cos_a.values())))
+        res_a_lock, _ = ns_a["_v18_rrf_union_dedup"](
+            ["CC(=O)Oc1ccccc1C(=O)O", "CC(=O)Nc1ccc(O)cc1"],
+            [0.10, 0.90],
+            ["Cn1cnc2c1c(=O)n(C)c(=O)n2C"],
+            _OKMShim(),
+            top_n=25,
+            lock_rank1=True,
+        )
+        assert res_a_lock[0] == "CC(=O)Oc1ccccc1C(=O)O", f"Lever A lock_rank1=True failed: {res_a_lock}"
         a_max, a_cons = score_candidates_by_analogues_n12(
             ["CC(=O)Nc1ccc(O)cc1", "CCCCCC"],
             [(0.90, 5, "CC(=O)Nc1ccc(O)cc1", "A1"), (0.70, 4, "COc1ccc(NC(C)=O)cc1", "A2")],
@@ -183,12 +193,13 @@ def main() -> None:
         assert a_max[0] > a_max[1] and a_cons[0] > a_cons[1] and np.all(np.isfinite(a_cons))
         print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 + N12 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
 
-        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + v18_frontier_weights (57f, 0-pop, ertl_np_z>=0, 0 NaNs)
+        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + FIORA + p2p_nl + v18_frontier_weights (61f, 0-pop, ertl_np_z>=0, 0 NaNs)
         v18_cfg = load_v18_frontier_weights()
-        assert len(v18_cfg["feature_names"]) == 57 and v18_cfg["zero_popularity_verified"] is True
-        assert "family_rank_prod_z" in v18_cfg["feature_names"]
+        assert len(v18_cfg["feature_names"]) == 61 and v18_cfg["zero_popularity_verified"] is True
+        for req_f61 in ("family_rank_prod_z", "fiora_cos_z", "fiora_raw", "p2p_nl_z", "p2p_nl_raw"):
+            assert req_f61 in v18_cfg["feature_names"], f"Missing {req_f61}"
         for wk_chk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
-            assert len(v18_cfg[wk_chk]) == 57
+            assert len(v18_cfg[wk_chk]) == 61
         import json as _tjson
         import tempfile as _ttmp
         from pathlib import Path as _TPath
@@ -202,14 +213,21 @@ def main() -> None:
             compute_multi_adduct_ppm_gauss as _t_ma_gauss,
             deisotope_ms2_peaks as _t_deiso,
             detect_isotope_m2_signature as _t_detect_m2,
+            extract_p2p_nl_obs as _t_p2p_obs,
             score_adduct_chemical_prior as _t_add_prior,
             score_bond_cleavage_evidence as _t_evid,
             score_contrastive_isomers as _t_cis,
+            score_p2p_nl_diffs as _t_p2p_score,
             score_subformula_feasibility as _t_subf,
         )
         from offline_kit.modules.denovo_class3 import _compiled_class3_reactions as _t_rxns
         from offline_kit.modules.subformula_feasibility import _candidate_ion_shifts as _t_shifts
         from offline_kit.modules.ultrams_uhead import UltraMSUHeadScorer as _TUHead, score_multi_adduct_ultrams as _t_multi_u
+
+        # Check Phase 2 peak_diff_nl (hexose 162.0528 + SO3 79.9568)
+        p2p_h = _t_p2p_obs(_tnp.array([449.108, 287.055, 207.098]), _tnp.array([0.8, 1.0, 0.7]))
+        assert "hexose" in p2p_h and "SO3" in p2p_h, f"Expected hexose + SO3 p2p diffs: {p2p_h}"
+        assert _t_p2p_score("O=c1c(O[C@@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)c(-c2ccc(OS(=O)(=O)O)cc2)oc2cc(O)cc(O)c12", p2p_h) > _t_p2p_score("O=c1c(O)c(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", p2p_h)
 
         # Check orthogonal family rank-product consensus
         frp = _t_fam_rp([
@@ -515,13 +533,14 @@ def main() -> None:
         assert len(no_inj) == 3 and feas_c[0]["smiles"] not in no_inj
         print(f"[7/8 LEVER C DENOVO GATE+SYNTH+12PPM+TAIL OK] triggered_pos={inj_c.index(feas_c[0]['smiles'])}, r12_intact=True")
 
-        # [8/8] END-TO-END MOCK KAGGLE EXECUTION OF EMITTED NOTEBOOK CELLS 42 & 43 (0 NaNs + Multi-Adduct Safe + Top-25 tautomer unique)
+        # [8/8] END-TO-END MOCK KAGGLE EXECUTION OF EMITTED NOTEBOOK CELLS 42 & 43 (0 NaNs + FIORA [M-H]- + Multi-Adduct + Top-25 tautomer unique)
         with _tf.TemporaryDirectory() as td:
             td_p = _P(td)
             in_dir = td_p / "input"
             work_dir = td_p / "working"
             (in_dir / "develuse" / "casmi26-ultrams-head-20261206").mkdir(parents=True)
             (in_dir / "aideesis" / "casmi26-dn-model-v1").mkdir(parents=True)
+            (in_dir / "ahmedberatozer" / "casmi26-fiora-os-v1" / "scorer").mkdir(parents=True)
             (in_dir / "comp").mkdir(parents=True)
             work_dir.mkdir(parents=True)
 
@@ -534,6 +553,23 @@ def main() -> None:
                 in_dir / "aideesis" / "casmi26-dn-model-v1" / "dnv1_best.pt",
             )
             _json.dump({"M3": ["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "c1ccccc1"]}, open(in_dir / "aideesis" / "casmi26-dn-model-v1" / "decoded.json", "w"))
+            (in_dir / "ahmedberatozer" / "casmi26-fiora-os-v1" / "scorer" / "fiora_score.py").write_text(
+                "import json\n"
+                "def setup(device='cpu'):\n"
+                "    return None\n"
+                "def score_candidates(te, cands_map, max_cands=25, log_every=25, deadline=None, checkpoint_path=None):\n"
+                "    out = {}\n"
+                "    for mid, cands in cands_map.items():\n"
+                "        if mid == 'M4':\n"
+                "            out[mid] = {c: (0.94 if 'O=C(O)' in c else 0.12) for c in cands}\n"
+                "        else:\n"
+                "            out[mid] = {c: 0.50 for c in cands}\n"
+                "    if checkpoint_path:\n"
+                "        open(checkpoint_path, 'w').write(json.dumps(out))\n"
+                "    return out\n",
+                encoding="utf-8",
+            )
+            sys.modules.pop("fiora_score", None)
 
             te_df = _pd.DataFrame(
                 [
@@ -542,6 +578,7 @@ def main() -> None:
                     {"molecule_id": "M2", "precursor_mz": 152.0706, "adduct": "[M+H]+", "ms2_mzs": [110.060, 118.040], "ms2_normalized_intensities": [1.0, 0.4]},
                     {"molecule_id": "M2", "precursor_mz": 150.0560, "adduct": "[M-H]-", "ms2_mzs": [107.037], "ms2_normalized_intensities": [1.0]},
                     {"molecule_id": "M3", "precursor_mz": 195.08736, "adduct": "[M+H]+", "ms2_mzs": [110.071, 138.066, 195.087], "ms2_normalized_intensities": [0.8, 1.0, 0.7]},
+                    {"molecule_id": "M4", "precursor_mz": 137.0244, "adduct": "[M-H]-", "ms2_mzs": [45.0000, 53.0397, 63.0240, 65.0397, 75.0240, 93.0346, 137.0244], "ms2_normalized_intensities": [0.08, 0.10, 0.12, 0.35, 0.15, 1.0, 0.40]},
                 ]
             )
             te_df.to_parquet(in_dir / "comp" / "test.parquet", index=False)
@@ -551,11 +588,22 @@ def main() -> None:
                     {"molecule_id": "M1", "smiles": "CC(=O)Nc1ccc(O)cc1;CC(=O)Oc1ccccc1C(=O)O"},
                     {"molecule_id": "M2", "smiles": "CC(=O)Nc1ccc(O)cc1;CC(O)=Nc1ccc(O)cc1;CC(=O)Oc1ccccc1C(=O)O"},
                     {"molecule_id": "M3", "smiles": "CC#N;CCC;CCCC"},
+                    {"molecule_id": "M4", "smiles": "O=COc1ccc(O)cc1;O=C(O)c1ccccc1O;Oc1ccc(C=O)cc1O;Oc1ccccc1"},
                 ]
             )
             sub_init.to_csv(work_dir / "submission.csv", index=False)
-            _json.dump({"M1": 0.96, "M2": 0.74, "M3": 0.45}, open(work_dir / "base_regime_meta.json", "w"))
-            _json.dump({"M2": {tautomer_metric_key("CC(=O)Nc1ccc(O)cc1"): 0.85}}, open(work_dir / "v18_dreams_scores.json", "w"))
+            _json.dump({"M1": 0.96, "M2": 0.74, "M3": 0.45, "M4": 0.42}, open(work_dir / "base_regime_meta.json", "w"))
+            _json.dump(
+                {
+                    "M2": {tautomer_metric_key("CC(=O)Nc1ccc(O)cc1"): 0.85},
+                    "M4": {
+                        tautomer_metric_key("O=C(O)c1ccccc1O"): 0.89,
+                        tautomer_metric_key("O=COc1ccc(O)cc1"): 0.22,
+                        tautomer_metric_key("Oc1ccc(C=O)cc1O"): 0.20,
+                    },
+                },
+                open(work_dir / "v18_dreams_scores.json", "w"),
+            )
             _json.dump({"M2": [(0.81, 5, "CC(=O)Nc1ccc(O)cc1", "GNPS")]}, open(work_dir / "extlib_1m_analogues.json", "w"))
             _json.dump({"M2": [("M1", 0.78, 5)]}, open(work_dir / "test_molnet_edges.json", "w"))
 
@@ -570,17 +618,21 @@ def main() -> None:
             ns_c["_apply_v18_lever_c_denovo_and_finalize"](input_root=str(in_dir), root_dir=str(work_dir))
 
             final_sub = _pd.read_csv(work_dir / "submission.csv", dtype=str)
-            assert len(final_sub) == 3 and (work_dir / "submission.parquet").is_file()
+            assert len(final_sub) == 4 and (work_dir / "submission.parquet").is_file()
+            assert (work_dir / "v18_fiora_scores.json").is_file()
             m1_cands = final_sub.loc[final_sub.molecule_id == "M1", "smiles"].iloc[0].split(";")
             m2_cands = final_sub.loc[final_sub.molecule_id == "M2", "smiles"].iloc[0].split(";")
             m3_cands = final_sub.loc[final_sub.molecule_id == "M3", "smiles"].iloc[0].split(";")
+            m4_cands = final_sub.loc[final_sub.molecule_id == "M4", "smiles"].iloc[0].split(";")
             assert m1_cands[0] == "CC(=O)Nc1ccc(O)cc1", "M1 Regime-1 Rank-1 lock violated!"
             assert len(m2_cands) == 2, f"M2 enol-keto tautomer duplicate survived: {m2_cands}"
             assert m3_cands[:2] == ["CC#N", "CCC"] and tautomer_metric_key("Cn1cnc2c1c(=O)n(C)c(=O)n2C") in [tautomer_metric_key(x) for x in m3_cands[2:]], (
                 f"M3 Class-3 De Novo tail injection failed: {m3_cands}"
             )
-            print(f"[8/8 E2E NOTEBOOK CELLS 42+43 OK] M1_locked=True | M2_taut_dedup={len(m2_cands)} | M3_cands={m3_cands}")
+            assert m4_cands[0] == "O=C(O)c1ccccc1O", f"M4 FIORA [M-H]- ICE-blind Rank-1 unlock failed: {m4_cands}"
+            print(f"[8/8 E2E NOTEBOOK CELLS 42+43 OK] M1_locked=True | M2_taut_dedup={len(m2_cands)} | M3_cands={m3_cands} | M4_fiora_r1={m4_cands[0]}")
     finally:
+        sys.modules.pop("fiora_score", None)
         socket.socket.connect = orig_conn
         socket.create_connection = orig_create
 

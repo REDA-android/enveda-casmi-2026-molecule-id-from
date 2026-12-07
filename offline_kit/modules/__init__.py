@@ -26,6 +26,7 @@ from .intrinsic_chemistry import (
 )
 from .magma_scorer import init_magma_engine, score_mol_magma_asymmetric
 from .neutral_loss import load_neutral_loss_atlas, score_neutral_loss_specificity
+from .peak_diff_nl import extract_p2p_nl_obs, score_p2p_nl_diffs
 from .rank_stability import (
     compute_family_rank_product,
     compute_rank_stability_features,
@@ -68,6 +69,7 @@ __all__ = [
     "deisotope_ms2_peaks",
     "detect_isotope_m2_signature",
     "ertl_np_and_sa",
+    "extract_p2p_nl_obs",
     "formula_exact_mass",
     "formula_rdbe_and_np_elem",
     "greedy_modified_cosine",
@@ -94,6 +96,7 @@ __all__ = [
     "score_mol_magma_asymmetric",
     "score_multi_ce_consistency",
     "score_neutral_loss_specificity",
+    "score_p2p_nl_diffs",
     "score_subformula_feasibility",
     "spectral_entropy",
     "spectral_entropy_similarity",
