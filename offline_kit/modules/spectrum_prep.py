@@ -172,38 +172,67 @@ def spectral_entropy_similarity(
     return float(np.clip(sim, 0.0, 1.0))
 
 
+def merge_multi_ce_with_repro(
+    spectra: list[tuple[np.ndarray, np.ndarray]],
+    precursor_mz: float,
+    merge_tol_da: float = 0.015,
+    max_peaks: int = 48,
+    timstof_ppm_corr: float = -1.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Merge up to 8 collision-energy spectra and return (mzs, rel_intensities, scan_counts)."""
+    if not spectra:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+    bins: list[list[float]] = []  # [mean_mz, sum_it, count]
+    for mzs, its in spectra[:8]:
+        pm, pi = preprocess_ms2_peaks(
+            mzs, its, precursor_mz, timstof_ppm_corr=timstof_ppm_corr, max_peaks=max_peaks
+        )
+        seen_bin_this_scan: set[int] = set()
+        for m, it in zip(pm, pi):
+            placed = False
+            for bi, b in enumerate(bins):
+                if abs(b[0] - m) <= merge_tol_da:
+                    if bi not in seen_bin_this_scan:
+                        b[2] += 1.0
+                        seen_bin_this_scan.add(bi)
+                    b[0] = (b[0] * b[1] + float(m) * float(it)) / max(b[1] + float(it), 1e-12)
+                    b[1] += float(it)
+                    placed = True
+                    break
+            if not placed:
+                bins.append([float(m), float(it), 1.0])
+                seen_bin_this_scan.add(len(bins) - 1)
+    if not bins:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy(), empty.copy()
+    # Reproducibility boost for peaks observed across multiple collision energies
+    m_arr = np.array([b[0] for b in bins], dtype=np.float64)
+    i_arr = np.array([b[1] * (1.0 + 0.15 * (b[2] - 1.0)) for b in bins], dtype=np.float64)
+    c_arr = np.array([b[2] for b in bins], dtype=np.float64)
+    if len(m_arr) > max_peaks:
+        keep = np.argsort(-i_arr)[:max_peaks]
+        m_arr, i_arr, c_arr = m_arr[keep], i_arr[keep], c_arr[keep]
+    ord_m = np.argsort(m_arr)
+    m_arr, i_arr, c_arr = m_arr[ord_m], i_arr[ord_m], c_arr[ord_m]
+    i_arr /= max(float(np.max(i_arr)), 1e-12)
+    return m_arr, i_arr, c_arr
+
+
 def merge_multi_ce_spectra(
     spectra: list[tuple[np.ndarray, np.ndarray]],
     precursor_mz: float,
     merge_tol_da: float = 0.015,
     max_peaks: int = 48,
+    timstof_ppm_corr: float = -1.5,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Merge up to 6 collision-energy spectra with cross-CE reproducibility boost."""
-    if not spectra:
-        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-    bins: list[list[float]] = []  # [mean_mz, sum_it, count]
-    for mzs, its in spectra[:6]:
-        pm, pi = preprocess_ms2_peaks(mzs, its, precursor_mz, max_peaks=max_peaks)
-        for m, it in zip(pm, pi):
-            placed = False
-            for b in bins:
-                if abs(b[0] - m) <= merge_tol_da:
-                    b[0] = (b[0] * b[2] + m) / (b[2] + 1.0)
-                    b[1] += float(it)
-                    b[2] += 1.0
-                    placed = True
-                    break
-            if not placed:
-                bins.append([float(m), float(it), 1.0])
-    if not bins:
-        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-    # Reproducibility boost for peaks observed across multiple collision energies
-    m_arr = np.array([b[0] for b in bins], dtype=np.float64)
-    i_arr = np.array([b[1] * (1.0 + 0.15 * (b[2] - 1.0)) for b in bins], dtype=np.float64)
-    if len(m_arr) > max_peaks:
-        keep = np.argsort(-i_arr)[:max_peaks]
-        m_arr, i_arr = m_arr[keep], i_arr[keep]
-    ord_m = np.argsort(m_arr)
-    m_arr, i_arr = m_arr[ord_m], i_arr[ord_m]
-    i_arr /= max(float(np.max(i_arr)), 1e-12)
+    """Merge up to 8 collision-energy spectra with cross-CE reproducibility boost."""
+    m_arr, i_arr, _ = merge_multi_ce_with_repro(
+        spectra,
+        precursor_mz=precursor_mz,
+        merge_tol_da=merge_tol_da,
+        max_peaks=max_peaks,
+        timstof_ppm_corr=timstof_ppm_corr,
+    )
     return m_arr, i_arr
+

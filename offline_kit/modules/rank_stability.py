@@ -42,19 +42,87 @@ def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.nd
     Args:
         score_matrix: shape (n_cands, n_scorers)
     """
-    n_cands, n_scorers = score_matrix.shape
+def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.ndarray]:
+    """Compute mean reciprocal rank, rank-std, and Leave-One-Expert-Out stability across active scorers.
+
+    Flat/constant (`ptp <= 1e-8`) or all-non-finite columns are excluded so unpopulated experts
+    never inflate `stab_top3_votes` via tie-rank averaging on small candidate pools.
+
+    Args:
+        score_matrix: shape (n_cands, n_scorers)
+    """
+    arr = np.asarray(score_matrix, dtype=np.float64)
+    if arr.ndim != 2:
+        n_cands = len(arr) if arr.ndim == 1 else 0
+        z = np.zeros(n_cands, dtype=np.float64)
+        return {
+            "stab_mrr": z,
+            "stab_std": z,
+            "stab_top3_votes": z,
+            "stab_loeo_min_mrr": z,
+            "stab_loeo_agreement": z,
+        }
+
+    n_cands, n_scorers = arr.shape
     if n_cands == 0 or n_scorers == 0:
         z = np.zeros(n_cands, dtype=np.float64)
-        return {"stab_mrr": z, "stab_std": z, "stab_top3_votes": z}
+        return {
+            "stab_mrr": z,
+            "stab_std": z,
+            "stab_top3_votes": z,
+            "stab_loeo_min_mrr": z,
+            "stab_loeo_agreement": z,
+        }
 
-    rank_mat = np.column_stack([_tie_aware_ranks(score_matrix[:, j]) for j in range(n_scorers)])
-    stab_mrr = np.mean(1.0 / np.maximum(1.0, rank_mat), axis=1)
+    active_cols: list[np.ndarray] = []
+    for j in range(n_scorers):
+        col = arr[:, j].copy()
+        finite_mask = np.isfinite(col)
+        if np.sum(finite_mask) < 2:
+            continue
+        col_f = col[finite_mask]
+        if float(np.ptp(col_f)) <= 1e-8:
+            continue
+        if not np.all(finite_mask):
+            col[~finite_mask] = float(np.min(col_f)) - 1.0
+        active_cols.append(_tie_aware_ranks(col))
+
+    m_act = len(active_cols)
+    if m_act == 0:
+        z = np.zeros(n_cands, dtype=np.float64)
+        return {
+            "stab_mrr": z,
+            "stab_std": z,
+            "stab_top3_votes": z,
+            "stab_loeo_min_mrr": z,
+            "stab_loeo_agreement": z,
+        }
+
+    rank_mat = np.column_stack(active_cols)
+    rr_mat = 1.0 / np.maximum(1.0, rank_mat)
+    stab_mrr = np.mean(rr_mat, axis=1)
     stab_std = np.std(rank_mat, axis=1)
     stab_top3_votes = np.sum(rank_mat <= 3.0, axis=1).astype(np.float64)
+
+    if m_act >= 2:
+        sum_rr = np.sum(rr_mat, axis=1)
+        loeo_mean_rr = (sum_rr[:, None] - rr_mat) / float(m_act - 1)
+        stab_loeo_min_mrr = np.min(loeo_mean_rr, axis=1)
+        loeo_top3_hits = np.zeros(n_cands, dtype=np.float64)
+        for k in range(m_act):
+            rk_k = _tie_aware_ranks(loeo_mean_rr[:, k])
+            loeo_top3_hits += (rk_k <= 3.0).astype(np.float64)
+        stab_loeo_agreement = loeo_top3_hits / float(m_act)
+    else:
+        stab_loeo_min_mrr = np.zeros(n_cands, dtype=np.float64)
+        stab_loeo_agreement = np.zeros(n_cands, dtype=np.float64)
+
     return {
         "stab_mrr": stab_mrr,
         "stab_std": stab_std,
         "stab_top3_votes": stab_top3_votes,
+        "stab_loeo_min_mrr": stab_loeo_min_mrr,
+        "stab_loeo_agreement": stab_loeo_agreement,
     }
 
 
@@ -66,8 +134,10 @@ def support_gated_rerank(
     r1_unexplained_major: float,
     top3_votes: np.ndarray,
     max_shift: int = 3,
+    loeo_min_mrr: np.ndarray | None = None,
+    min_votes: float = 2.0,
 ) -> list[str]:
-    """Rerank Top-25 with strict Regime-1 lock and support-gated Rank-1 unlock."""
+    """Rerank Top-25 with strict Regime-1 lock, LOEO-guarded Rank-1 unlock, and bounded max_shift."""
     n = len(top25)
     if n <= 2:
         return list(top25)
@@ -76,7 +146,20 @@ def support_gated_rerank(
     if lib_max >= 0.90:
         return list(top25)
 
-    scores = np.array([-math.log(i + 1) + float(combined_deltas[i]) for i in range(n)], dtype=np.float64)
+    shift_lim = max(1, int(max_shift))
+    scores = np.array(
+        [
+            -math.log(i + 1) + (float(combined_deltas[i]) if np.isfinite(combined_deltas[i]) else 0.0)
+            for i in range(n)
+        ],
+        dtype=np.float64,
+    )
+    votes = np.where(np.isfinite(top3_votes), top3_votes, 0.0)
+    loeo = (
+        np.where(np.isfinite(loeo_min_mrr), loeo_min_mrr, 0.0)
+        if loeo_min_mrr is not None and len(loeo_min_mrr) == n
+        else None
+    )
 
     # Check whether Rank 1 can be unlocked (only for lib_max < 0.82)
     can_unlock_r1 = (lib_max < 0.82) and (
@@ -84,29 +167,25 @@ def support_gated_rerank(
     )
     unlock_idx = 0
     if can_unlock_r1:
-        # Only a Top-4 challenger with >= 2 independent scorer Top-3 votes and clear score lead can take Rank 1
         best_c = 0
-        for i in range(1, min(4, n)):
-            if top3_votes[i] >= 2.0 and scores[i] > scores[best_c] + 0.15:
+        r1_loeo = float(loeo[0]) if loeo is not None else 0.0
+        for i in range(1, min(1 + shift_lim, n)):
+            if votes[i] >= float(min_votes) and scores[i] > scores[best_c] + 0.15:
+                if loeo is not None and float(loeo[i]) < r1_loeo - 0.05:
+                    continue
                 best_c = i
         unlock_idx = best_c
 
-    if unlock_idx != 0:
-        # Promote unlock_idx to Rank 1, keep rest sorted with max_shift
-        tail = [i for i in range(n) if i != unlock_idx]
-        tail_sorted = sorted(tail, key=lambda i: (-scores[i], i))
-        return [top25[unlock_idx]] + [top25[i] for i in tail_sorted]
+    placed = [unlock_idx]
+    remaining = [i for i in range(n) if i != unlock_idx]
+    for pos in range(1, n):
+        min_rem = remaining[0]
+        if pos >= min_rem + shift_lim:
+            chosen = min_rem
+        else:
+            eligible = [i for i in remaining if i <= pos + shift_lim]
+            chosen = max(eligible, key=lambda idx: (float(scores[idx]), -idx)) if eligible else min_rem
+        placed.append(chosen)
+        remaining.remove(chosen)
+    return [top25[i] for i in placed]
 
-    # Standard Rank-1-locked bounded-shift rerank
-    best_idx = list(range(n))
-    for _ in range(max_shift):
-        moved = False
-        for pos in range(1, n - 1):
-            a, b = best_idx[pos], best_idx[pos + 1]
-            if scores[b] > scores[a] + 1e-9:
-                if abs(b - pos) <= max_shift and abs(a - (pos + 1)) <= max_shift:
-                    best_idx[pos], best_idx[pos + 1] = b, a
-                    moved = True
-        if not moved:
-            break
-    return [top25[i] for i in best_idx]

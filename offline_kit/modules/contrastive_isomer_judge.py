@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-# 18 diagnostic functional-group motifs coupled to exact neutral losses (Da):
+# Diagnostic functional-group motifs coupled to exact neutral losses (Da):
 # (name, smarts, tuple_of_diagnostic_neutral_losses_da, weight, is_high_reliability_conjugate)
 _CONTRASTIVE_MOTIFS: list[tuple[str, str, tuple[float, ...], float, bool]] = [
     ("hexose_O_glycoside", "[OX2]([#6])[CX4]1[OX2][CX4]([CX4][OX2H1])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[OX2H1]", (162.052824, 180.063388), 2.0, True),
@@ -33,7 +33,27 @@ _CONTRASTIVE_MOTIFS: list[tuple[str, str, tuple[float, ...], float, bool]] = [
     ("aromatic_nitrogen", "[nX2,nX3]", (27.010899,), 0.9, False),
     ("sulfoxide_sulfone", "[SX3,SX4](=O)", (47.966986, 63.961900), 1.3, False),
     ("chloro_substituent", "[Cl]", (35.976678,), 1.2, False),
+    ("bromo_substituent", "[Br]", (78.918338, 79.926162), 1.3, False),
+    ("benzoyl_ester", "[CX3](=O)c1ccccc1", (122.036779, 105.034040), 1.4, False),
+    ("benzyl_tropylium", "[OX2,NX3][CH2]c1ccccc1", (91.054775, 92.062600), 1.2, False),
+    ("indole_core", "c1ccc2[nH]ccc2c1", (), 1.2, False),
+    ("phosphocholine", "[OX2][PX4](=O)([OX2,OX1-])[OX2][CH2][CH2][NX4+]([CH3])([CH3])[CH3]", (183.066044,), 1.6, False),
 ]
+
+# Companion diagnostic low-m/z product ions (positively or negatively charged exact m/z):
+_DIAGNOSTIC_FRAG_IONS: dict[str, tuple[float, ...]] = {
+    "hexose_O_glycoside": (163.060101, 145.049536),
+    "glucuronide": (113.024417, 175.024812, 85.029502),
+    "rhamnoside_deoxyhexose": (147.065186, 129.054621),
+    "pentoside": (133.049536, 115.038971),
+    "sulfate_ester": (79.957363, 96.960103),
+    "phosphate_ester": (78.959052, 96.969617),
+    "benzoyl_ester": (105.033491, 77.038577),
+    "benzyl_tropylium": (91.054227, 65.038577),
+    "indole_core": (130.065125, 132.080775, 117.057300),
+    "phosphocholine": (184.073322, 125.000370, 86.096425),
+}
+
 
 
 @lru_cache(maxsize=1)
@@ -76,21 +96,28 @@ def score_contrastive_isomers(
         return out
 
     corr = 1.0 + timstof_ppm_corr * 1e-6
-    diffs = float(prec_mz) * corr - m_arr * corr
+    m_corr = m_arr * corr
+    diffs = float(prec_mz) * corr - m_corr
     rel_it = it_arr / (float(np.max(it_arr)) + 1e-12)
     n_peaks = len(m_arr)
 
     motifs = _compiled_contrastive_motifs()
     n_motifs = len(motifs)
 
-    # Pre-check each motif's max observed relative intensity in the query MS/MS spectrum
+    # Pre-check each motif's max observed relative intensity (neutral loss OR diagnostic product ion)
     obs_rel = np.zeros(n_motifs, dtype=np.float64)
-    for fi, (_, _, losses, _, _) in enumerate(motifs):
+    for fi, (name, _, losses, _, _) in enumerate(motifs):
         best_r = 0.0
         for lm in losses:
             hit = np.abs(diffs - lm) <= tol_da
             if np.any(hit):
                 r = float(np.max(rel_it[hit]))
+                if r > best_r:
+                    best_r = r
+        for fm in _DIAGNOSTIC_FRAG_IONS.get(name, ()):
+            hit_f = np.abs(m_corr - fm) <= tol_da
+            if np.any(hit_f):
+                r = float(np.max(rel_it[hit_f]))
                 if r > best_r:
                     best_r = r
         obs_rel[fi] = best_r

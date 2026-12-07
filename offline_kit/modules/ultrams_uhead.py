@@ -19,7 +19,7 @@ from typing import Any, Sequence
 
 import numpy as np
 from rdkit import Chem
-from rdkit.Chem import rdMolDescriptors
+from rdkit.Chem import MACCSkeys, rdMolDescriptors
 
 try:
     from rdkit.Chem import rdFingerprintGenerator as _rfg
@@ -77,6 +77,30 @@ def compute_morgan_bits(mol_or_smiles: Any, n_bits: int = 2048, radius: int = 2)
         return out
 
 
+def compute_mol_features(mol_or_smiles: Any, n_bits: int = 2048, radius: int = 2) -> np.ndarray:
+    """Compute Morgan bits or Morgan+MACCS167 concatenation matching checkpoint `mol_dim`."""
+    n_bits = int(n_bits)
+    if n_bits in (2215, 4263):
+        m_bits = n_bits - 167
+        mol = (
+            Chem.MolFromSmiles(str(mol_or_smiles))
+            if not isinstance(mol_or_smiles, Chem.Mol)
+            else mol_or_smiles
+        )
+        morg = compute_morgan_bits(mol, n_bits=m_bits, radius=radius)
+        mac = np.zeros((167,), dtype=np.float32)
+        if mol is not None:
+            try:
+                mfp = MACCSkeys.GenMACCSKeys(mol)
+                arr = np.zeros((167,), dtype=np.int8)
+                Chem.DataStructs.ConvertToNumpyArray(mfp, arr)
+                mac = arr.astype(np.float32)
+            except Exception:
+                pass
+        return np.concatenate([morg, mac], axis=0).astype(np.float32)
+    return compute_morgan_bits(mol_or_smiles, n_bits=n_bits, radius=radius)
+
+
 def encode_spectrum_bins(
     mzs: np.ndarray,
     intensities: np.ndarray,
@@ -117,74 +141,137 @@ def encode_spectrum_bins(
     return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
+def _make_activation(act_name: str = "gelu"):
+    import torch.nn as nn
+
+    a = str(act_name or "gelu").lower()
+    if a == "relu":
+        return nn.ReLU()
+    if a in ("silu", "swish"):
+        return nn.SiLU()
+    return nn.GELU()
+
+
+def _build_sequential_from_sub(
+    sub: dict[str, Any],
+    activation: str = "gelu",
+) -> tuple[Any | None, int | None]:
+    import torch
+    import torch.nn as nn
+
+    weight_keys = [k for k in sub if k.endswith(".weight") and isinstance(sub[k], torch.Tensor) and sub[k].ndim == 2]
+    if not weight_keys:
+        return None, None
+
+    def _sort_key(k: str) -> tuple[int, str]:
+        parts = k.split(".")
+        nums = [int(p) for p in parts if p.isdigit()]
+        return (nums[0] if nums else 999999, k)
+
+    weight_keys = sorted(weight_keys, key=_sort_key)
+    layers: list[nn.Module] = []
+    in_dim = int(sub[weight_keys[0]].shape[1])
+    prev_out: int | None = None
+    for i, wk in enumerate(weight_keys):
+        w = sub[wk].detach().cpu().float()
+        if prev_out is not None and int(w.shape[1]) != prev_out:
+            return None, None
+        bk = wk[: -len(".weight")] + ".bias"
+        b = sub.get(bk)
+        lin = nn.Linear(w.shape[1], w.shape[0], bias=b is not None)
+        with torch.no_grad():
+            lin.weight.copy_(w)
+            if b is not None and isinstance(b, torch.Tensor):
+                lin.bias.copy_(b.detach().cpu().float())
+        layers.append(lin)
+        prev_out = int(w.shape[0])
+
+        stem = wk[: -len(".weight")]
+        if stem.isdigit():
+            nxt_stem = str(int(stem) + 1)
+            rm_k = f"{nxt_stem}.running_mean"
+            rv_k = f"{nxt_stem}.running_var"
+            nw_k = f"{nxt_stem}.weight"
+            nb_k = f"{nxt_stem}.bias"
+            if rm_k in sub and rv_k in sub and sub[rm_k].shape[0] == w.shape[0]:
+                has_aff = (nw_k in sub) and (sub[nw_k].ndim == 1) and (sub[nw_k].shape[0] == w.shape[0])
+                bn = nn.BatchNorm1d(w.shape[0], affine=has_aff)
+                with torch.no_grad():
+                    bn.running_mean.copy_(sub[rm_k].detach().cpu().float())
+                    bn.running_var.copy_(sub[rv_k].detach().cpu().float())
+                    if has_aff:
+                        bn.weight.copy_(sub[nw_k].detach().cpu().float())
+                        if nb_k in sub:
+                            bn.bias.copy_(sub[nb_k].detach().cpu().float())
+                    nt_k = f"{nxt_stem}.num_batches_tracked"
+                    if nt_k in sub:
+                        bn.num_batches_tracked.copy_(sub[nt_k].detach().cpu())
+                layers.append(bn)
+            elif nw_k in sub and sub[nw_k].ndim == 1 and sub[nw_k].shape[0] == w.shape[0]:
+                ln = nn.LayerNorm(w.shape[0])
+                with torch.no_grad():
+                    ln.weight.copy_(sub[nw_k].detach().cpu().float())
+                    if nb_k in sub:
+                        ln.bias.copy_(sub[nb_k].detach().cpu().float())
+                layers.append(ln)
+
+        if i + 1 < len(weight_keys):
+            layers.append(_make_activation(activation))
+    net = nn.Sequential(*layers).cpu().float().eval()
+    return net, in_dim
+
+
 def _extract_mlp_from_state_dict(
     state_dict: dict[str, Any],
     prefix_candidates: Sequence[str],
+    activation: str = "gelu",
 ) -> tuple[Any | None, int | None]:
-    """Reconstruct a sequential CPU float32 Linear/Norm/GELU tower from state_dict keys."""
+    """Reconstruct a sequential CPU float32 Linear/BatchNorm/LayerNorm tower without cross-tower mixing."""
     import torch
     import torch.nn as nn
 
     for pref in prefix_candidates:
-        sub = {
-            k[len(pref):].lstrip("."): v
-            for k, v in state_dict.items()
-            if (k.startswith(pref + ".") or (pref == "" and isinstance(v, torch.Tensor)))
-            and isinstance(v, torch.Tensor)
-        }
-        weight_keys = [k for k in sub if k.endswith(".weight") and sub[k].ndim == 2]
-        if not weight_keys:
-            # Handle top-level single layer `spec_proj.weight`
-            if f"{pref}.weight" in state_dict and state_dict[f"{pref}.weight"].ndim == 2:
-                w = state_dict[f"{pref}.weight"].detach().cpu().float()
-                b = state_dict.get(f"{pref}.bias")
-                lin = nn.Linear(w.shape[1], w.shape[0], bias=b is not None)
-                with torch.no_grad():
-                    lin.weight.copy_(w)
-                    if b is not None:
-                        lin.bias.copy_(b.detach().cpu().float())
-                lin.eval()
-                return lin, int(w.shape[1])
+        if pref == "":
+            all_2d = [
+                k for k, v in state_dict.items()
+                if isinstance(v, torch.Tensor) and k.endswith(".weight") and v.ndim == 2
+            ]
+            top_groups = {k.split(".")[0] for k in all_2d if len(k.split(".")) >= 3}
+            if len(top_groups) > 1:
+                continue
+            sub = {
+                k: v for k, v in state_dict.items()
+                if isinstance(v, torch.Tensor) and (len(k.split(".")) <= 2 or len(top_groups) <= 1)
+            }
+            if len(top_groups) == 1:
+                only_p = next(iter(top_groups))
+                sub = {k[len(only_p) + 1 :]: v for k, v in sub.items() if k.startswith(only_p + ".")}
+            net, in_dim = _build_sequential_from_sub(sub, activation=activation)
+            if net is not None:
+                return net, in_dim
             continue
 
-        # Sort numerically when indices exist, preserving insertion order otherwise
-        def _sort_key(k: str) -> tuple[int, str]:
-            parts = k.split(".")
-            nums = [int(p) for p in parts if p.isdigit()]
-            return (nums[0] if nums else 999999, k)
+        sub = {
+            k[len(pref) :].lstrip("."): v
+            for k, v in state_dict.items()
+            if k.startswith(pref + ".") and isinstance(v, torch.Tensor)
+        }
+        net, in_dim = _build_sequential_from_sub(sub, activation=activation)
+        if net is not None:
+            return net, in_dim
 
-        weight_keys = sorted(weight_keys, key=_sort_key)
-        layers: list[nn.Module] = []
-        in_dim = int(sub[weight_keys[0]].shape[1])
-        for i, wk in enumerate(weight_keys):
-            w = sub[wk].detach().cpu().float()
-            bk = wk[: -len(".weight")] + ".bias"
-            b = sub.get(bk)
-            lin = nn.Linear(w.shape[1], w.shape[0], bias=b is not None)
-            with torch.no_grad():
-                lin.weight.copy_(w)
-                if b is not None:
-                    lin.bias.copy_(b.detach().cpu().float())
-            layers.append(lin)
-            # Check matching LayerNorm if present right after this index
-            stem = wk[: -len(".weight")]
-            ln_w_key = None
-            if stem.isdigit():
-                nxt = str(int(stem) + 1) + ".weight"
-                if nxt in sub and sub[nxt].ndim == 1 and sub[nxt].shape[0] == w.shape[0]:
-                    ln_w_key = nxt
-            if ln_w_key is not None:
-                ln = nn.LayerNorm(w.shape[0])
+        if f"{pref}.weight" in state_dict and isinstance(state_dict[f"{pref}.weight"], torch.Tensor):
+            w = state_dict[f"{pref}.weight"]
+            if w.ndim == 2:
+                w_cpu = w.detach().cpu().float()
+                b = state_dict.get(f"{pref}.bias")
+                lin = nn.Linear(w_cpu.shape[1], w_cpu.shape[0], bias=b is not None)
                 with torch.no_grad():
-                    ln.weight.copy_(sub[ln_w_key].detach().cpu().float())
-                    ln_b = ln_w_key[: -len(".weight")] + ".bias"
-                    if ln_b in sub:
-                        ln.bias.copy_(sub[ln_b].detach().cpu().float())
-                layers.append(ln)
-            if i + 1 < len(weight_keys):
-                layers.append(nn.GELU())
-        net = nn.Sequential(*layers).cpu().float().eval()
-        return net, in_dim
+                    lin.weight.copy_(w_cpu)
+                    if b is not None and isinstance(b, torch.Tensor):
+                        lin.bias.copy_(b.detach().cpu().float())
+                lin.eval()
+                return lin, int(w_cpu.shape[1])
     return None, None
 
 
@@ -201,6 +288,8 @@ class UltraMSUHeadScorer:
         self.mode: str = "uninitialized"
         self.spec_dim: int = 2048
         self.mol_dim: int = 2048
+        self.max_mz: float = 1200.0
+        self.activation: str = "gelu"
         self.spec_tower: Any = None
         self.mol_tower: Any = None
         self.joint_mlp: Any = None
@@ -257,6 +346,10 @@ class UltraMSUHeadScorer:
                 self.mol_dim = int(cfg["mol_dim"])
             if "temperature" in cfg:
                 self.temperature = float(cfg["temperature"])
+            if "max_mz" in cfg or "mz_max" in cfg:
+                self.max_mz = float(cfg.get("max_mz", cfg.get("mz_max", 1200.0)))
+            if "activation" in cfg or "act" in cfg:
+                self.activation = str(cfg.get("activation") or cfg.get("act") or "gelu").lower()
 
         sd = (
             obj.get("uhead_state_dict")
@@ -276,11 +369,24 @@ class UltraMSUHeadScorer:
             return
 
         self.metadata["n_tensors"] = len(sd)
+        top_prefixes: list[str] = []
+        for k, v in sd.items():
+            if isinstance(v, torch.Tensor) and "." in k:
+                p = k.split(".")[0]
+                if p not in top_prefixes:
+                    top_prefixes.append(p)
+
+        auto_spec_prefs = [p for p in top_prefixes if any(t in p.lower() for t in ("spec", "ms", "mz"))]
+        auto_mol_prefs = [p for p in top_prefixes if any(t in p.lower() for t in ("mol", "fp", "cand", "chem", "struct"))]
         spec_net, spec_in = _extract_mlp_from_state_dict(
-            sd, ["spec_net", "spec_tower", "spec_proj", "spec_head", "spectrum_encoder", "ms_proj"]
+            sd,
+            ["spec_net", "spec_tower", "spec_proj", "spec_head", "spectrum_encoder", "ms_proj", *auto_spec_prefs],
+            activation=self.activation,
         )
         mol_net, mol_in = _extract_mlp_from_state_dict(
-            sd, ["mol_net", "mol_tower", "mol_proj", "mol_head", "fp_head", "fp_proj", "cand_proj"]
+            sd,
+            ["mol_net", "mol_tower", "mol_proj", "mol_head", "fp_head", "fp_proj", "cand_proj", *auto_mol_prefs],
+            activation=self.activation,
         )
         if spec_net is not None and mol_net is not None and spec_in and mol_in:
             self.spec_tower = spec_net
@@ -290,18 +396,25 @@ class UltraMSUHeadScorer:
             self.mode = "dual_tower_cpu_fp32"
             return
 
+        auto_joint_prefs = [p for p in top_prefixes if any(t in p.lower() for t in ("joint", "uhead", "head", "mlp", "score", "classifier", "net"))]
         joint_net, joint_in = _extract_mlp_from_state_dict(
-            sd, ["joint_mlp", "head", "classifier", "scorer", "mlp", ""]
+            sd,
+            ["joint_mlp", "head", "classifier", "scorer", "mlp", *auto_joint_prefs, ""],
+            activation=self.activation,
         )
         if joint_net is not None and joint_in:
             self.joint_mlp = joint_net
-            half = int(joint_in) // 2
-            if half >= 128 and half * 2 == int(joint_in):
-                self.spec_dim = half
-                self.mol_dim = half
+            if "spec_dim" in cfg and "mol_dim" in cfg and int(cfg["spec_dim"]) + int(cfg["mol_dim"]) == int(joint_in):
+                self.spec_dim = int(cfg["spec_dim"])
+                self.mol_dim = int(cfg["mol_dim"])
             else:
-                self.spec_dim = int(cfg.get("spec_dim", min(1024, int(joint_in) // 2)))
-                self.mol_dim = max(64, int(joint_in) - self.spec_dim)
+                half = int(joint_in) // 2
+                if half >= 128 and half * 2 == int(joint_in):
+                    self.spec_dim = half
+                    self.mol_dim = half
+                else:
+                    self.spec_dim = int(cfg.get("spec_dim", min(1024, int(joint_in) // 2)))
+                    self.mol_dim = max(64, int(joint_in) - self.spec_dim)
             self.mode = "joint_mlp_cpu_fp32"
             return
 
@@ -335,16 +448,21 @@ class UltraMSUHeadScorer:
         import torch
         import torch.nn.functional as F
 
-        tims_scale = float(self.tims_w / 3.0) if is_timstof else 1.0
+        tims_scale = (
+            min(1.35, 1.0 + 0.08 * max(0.0, float(self.tims_w) - 1.0))
+            if is_timstof
+            else 0.85
+        )
         spec_vec = encode_spectrum_bins(
             ms2_mzs,
             ms2_intens,
             precursor_mz=float(precursor_mz),
             ion_mode=int(ion_mode),
             n_bins=self.spec_dim,
+            max_mz=self.max_mz,
         )
         mol_mat = np.stack(
-            [compute_morgan_bits(s, n_bits=self.mol_dim) for s in candidate_smiles],
+            [compute_mol_features(s, n_bits=self.mol_dim) for s in candidate_smiles],
             axis=0,
         ).astype(np.float32)
 

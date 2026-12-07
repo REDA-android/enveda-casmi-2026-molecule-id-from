@@ -26,11 +26,12 @@ from .spectral_coverage import compute_asymmetric_coverage
 from .spectrum_prep import (
     greedy_modified_cosine,
     merge_multi_ce_spectra,
+    merge_multi_ce_with_repro,
     preprocess_ms2_peaks,
     spectral_entropy,
     spectral_entropy_similarity,
 )
-from .subformula_feasibility import score_subformula_feasibility
+from .subformula_feasibility import compute_formula_posterior, score_subformula_feasibility
 from .tanimoto_consensus import calibrate_intra_query, compute_intra_query_features, tanimoto_consensus_rerank
 from .transductive_network import build_test_molecular_network, propagate_network_consensus
 
@@ -41,6 +42,7 @@ __all__ = [
     "canonicalize_and_key",
     "coconut_lotus_membership",
     "compute_asymmetric_coverage",
+    "compute_formula_posterior",
     "compute_intra_query_features",
     "compute_rank_stability_features",
     "ertl_np_and_sa",
@@ -53,6 +55,7 @@ __all__ = [
     "load_coconut_lotus_lookup",
     "load_neutral_loss_atlas",
     "merge_multi_ce_spectra",
+    "merge_multi_ce_with_repro",
     "neutral_mass_from_adduct",
     "normalize_adduct_name",
     "precursor_mz_from_neutral",
