@@ -321,3 +321,45 @@ def compute_formula_posterior(
         form_post[lp] = float(np.sum(w[lp]) / w_sum)
     return ppm_gauss, form_post
 
+
+def score_multi_ce_consistency(
+    mol_or_smiles: Any,
+    precursor_mz: float,
+    spectra: Sequence[tuple[np.ndarray, np.ndarray]],
+    ion_mode: int = 1,
+    tol_ppm: float = 12.0,
+    adduct: str | None = None,
+    timstof_ppm_corr: float = 0.0,
+) -> float:
+    """Measure per-CE subformula fit stability across individual collision-energy scans (0..1+).
+
+    Returns `0.55 * mean_ce_cov + 0.45 * min_ce_cov` across up to 3 richest CE scans,
+    penalizing decoys that only explain noise peaks merged from a single spurious scan.
+    """
+    if not spectra:
+        return 0.0
+    pmz_cal = float(precursor_mz) * (1.0 + float(timstof_ppm_corr) * 1e-6)
+    covs: list[float] = []
+    for rm, ri in list(spectra)[:4]:
+        m_arr = np.asarray(rm, dtype=np.float64)
+        i_arr = np.asarray(ri, dtype=np.float64)
+        if len(m_arr) < 3 or len(m_arr) != len(i_arr):
+            continue
+        if float(timstof_ppm_corr) != 0.0:
+            m_arr = m_arr * (1.0 + float(timstof_ppm_corr) * 1e-6)
+        sf = score_subformula_feasibility(
+            mol_or_smiles,
+            precursor_mz=pmz_cal,
+            ms2_mzs=m_arr,
+            ms2_intens=i_arr,
+            ion_mode=int(ion_mode),
+            tol_ppm=float(tol_ppm),
+            adduct=adduct,
+        )
+        covs.append(max(0.0, float(sf["subform_cov"]) - 0.5 * float(sf["unexplained_major"])))
+        if len(covs) >= 3:
+            break
+    if not covs:
+        return 0.0
+    return float(0.55 * np.mean(covs) + 0.45 * np.min(covs))
+

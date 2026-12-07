@@ -17,36 +17,39 @@ from typing import Sequence
 import numpy as np
 
 
-def _tie_aware_ranks(scores: np.ndarray) -> np.ndarray:
-    """Return 1-based tie-aware ranks (higher score = rank 1)."""
+def _tie_aware_ranks_and_counts(scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return 1-based tie-aware ranks and tie-block sizes (higher score = rank 1)."""
     n = len(scores)
     if n == 0:
-        return np.empty(0, dtype=np.float64)
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
     order = np.argsort(-scores, kind="mergesort")
     ranks = np.empty(n, dtype=np.float64)
+    counts = np.ones(n, dtype=np.int64)
     i = 0
     while i < n:
         j = i + 1
         while j < n and abs(scores[order[j]] - scores[order[i]]) <= 1e-9:
             j += 1
         avg_r = 0.5 * (i + 1 + j)
+        sz = j - i
         for k in range(i, j):
             ranks[order[k]] = avg_r
+            counts[order[k]] = sz
         i = j
+    return ranks, counts
+
+
+def _tie_aware_ranks(scores: np.ndarray) -> np.ndarray:
+    """Return 1-based tie-aware ranks (higher score = rank 1)."""
+    ranks, _ = _tie_aware_ranks_and_counts(scores)
     return ranks
 
 
 def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.ndarray]:
-    """Compute mean reciprocal rank & rank-std stability across independent scorers.
-
-    Args:
-        score_matrix: shape (n_cands, n_scorers)
-    """
-def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.ndarray]:
     """Compute mean reciprocal rank, rank-std, and Leave-One-Expert-Out stability across active scorers.
 
-    Flat/constant (`ptp <= 1e-8`) or all-non-finite columns are excluded so unpopulated experts
-    never inflate `stab_top3_votes` via tie-rank averaging on small candidate pools.
+    Flat/constant (`ptp <= 1e-8`) or all-non-finite columns are excluded, and large tied blocks
+    (`tie_size >= 4`, e.g. same-formula isomers or unscored zeros) never inflate `stab_top3_votes`.
 
     Args:
         score_matrix: shape (n_cands, n_scorers)
@@ -75,6 +78,7 @@ def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.nd
         }
 
     active_cols: list[np.ndarray] = []
+    active_tie_counts: list[np.ndarray] = []
     for j in range(n_scorers):
         col = arr[:, j].copy()
         finite_mask = np.isfinite(col)
@@ -85,7 +89,9 @@ def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.nd
             continue
         if not np.all(finite_mask):
             col[~finite_mask] = float(np.min(col_f)) - 1.0
-        active_cols.append(_tie_aware_ranks(col))
+        rk_j, tc_j = _tie_aware_ranks_and_counts(col)
+        active_cols.append(rk_j)
+        active_tie_counts.append(tc_j)
 
     m_act = len(active_cols)
     if m_act == 0:
@@ -99,10 +105,11 @@ def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.nd
         }
 
     rank_mat = np.column_stack(active_cols)
+    tie_mat = np.column_stack(active_tie_counts)
     rr_mat = 1.0 / np.maximum(1.0, rank_mat)
     stab_mrr = np.mean(rr_mat, axis=1)
     stab_std = np.std(rank_mat, axis=1)
-    stab_top3_votes = np.sum(rank_mat <= 3.0, axis=1).astype(np.float64)
+    stab_top3_votes = np.sum((rank_mat <= 3.0) & (tie_mat <= 3), axis=1).astype(np.float64)
 
     if m_act >= 2:
         sum_rr = np.sum(rr_mat, axis=1)
@@ -110,8 +117,8 @@ def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.nd
         stab_loeo_min_mrr = np.min(loeo_mean_rr, axis=1)
         loeo_top3_hits = np.zeros(n_cands, dtype=np.float64)
         for k in range(m_act):
-            rk_k = _tie_aware_ranks(loeo_mean_rr[:, k])
-            loeo_top3_hits += (rk_k <= 3.0).astype(np.float64)
+            rk_k, tc_k = _tie_aware_ranks_and_counts(loeo_mean_rr[:, k])
+            loeo_top3_hits += ((rk_k <= 3.0) & (tc_k <= 3)).astype(np.float64)
         stab_loeo_agreement = loeo_top3_hits / float(m_act)
     else:
         stab_loeo_min_mrr = np.zeros(n_cands, dtype=np.float64)

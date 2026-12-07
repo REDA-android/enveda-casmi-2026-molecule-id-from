@@ -302,3 +302,63 @@ def score_candidates_by_analogues(
                 best_v = v
         out[i] = best_v
     return out
+
+
+def score_candidates_by_analogues_n12(
+    cand_smiles: list[str],
+    analogue_list: list[tuple[float, int, str, str]],
+    fp_cache: dict[str, Any] | None = None,
+    max_analogues: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Transfer structural evidence from up to Top-12 modified-cosine analogues.
+
+    Returns `(max_scores, cons_scores)` of shape `(len(cand_smiles),)`:
+      - `max_scores[i] = max_a (mod_cos_a * Tanimoto_2048(a, c_i))`
+      - `cons_scores[i] = sum_a (mod_cos_a^2 * Tanimoto_2048(a, c_i)) / sum_a (mod_cos_a^2)`
+    """
+    from rdkit import Chem, DataStructs, RDLogger
+    from rdkit.Chem import rdFingerprintGenerator
+
+    RDLogger.DisableLog("rdApp.*")
+    n = len(cand_smiles)
+    out_max = np.zeros(n, dtype=np.float64)
+    out_cons = np.zeros(n, dtype=np.float64)
+    if n == 0 or not analogue_list:
+        return out_max, out_cons
+
+    mgen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    cache = fp_cache if fp_cache is not None else {}
+
+    def _get_fp(sm: str):
+        if sm in cache:
+            return cache[sm]
+        m = Chem.MolFromSmiles(sm)
+        fp = mgen.GetFingerprint(m) if m is not None else None
+        cache[sm] = fp
+        return fp
+
+    ana_fps = []
+    for mod_cos, _, a_smi, _ in list(analogue_list)[: int(max_analogues)]:
+        afp = _get_fp(a_smi)
+        if afp is not None and float(mod_cos) > 0.0:
+            ana_fps.append((float(mod_cos), float(mod_cos) ** 2, afp))
+    if not ana_fps:
+        return out_max, out_cons
+
+    w_sum = sum(w for _, w, _ in ana_fps) + 1e-12
+    for i, c_smi in enumerate(cand_smiles):
+        cfp = _get_fp(c_smi)
+        if cfp is None:
+            continue
+        best_v = 0.0
+        acc_c = 0.0
+        for mod_cos, w, afp in ana_fps:
+            tan = float(DataStructs.TanimotoSimilarity(afp, cfp))
+            v = mod_cos * tan
+            if v > best_v:
+                best_v = v
+            acc_c += w * tan
+        out_max[i] = best_v
+        out_cons[i] = acc_c / w_sum
+    return out_max, out_cons
+

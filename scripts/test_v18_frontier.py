@@ -27,7 +27,9 @@ def main() -> None:
             compute_rank_stability_features,
             merge_multi_ce_spectra,
             merge_multi_ce_with_repro,
+            score_candidates_by_analogues_n12,
             score_contrastive_isomers,
+            score_multi_ce_consistency,
             score_subformula_feasibility,
             spectral_entropy,
             spectral_entropy_similarity,
@@ -70,9 +72,12 @@ def main() -> None:
         assert sf_c31["subform_cov"] > 0.95, f"C31 / [F+Na]+ subformula matching regressed: {sf_c31}"
         ppm_g, post_f = compute_formula_posterior([caff, "CCCCCCCCCC"], 195.087652, "[M+H]+", [sf_good["subform_score"], sf_bad["subform_score"]], timstof_ppm_corr=0.0)
         assert float(post_f[0]) > float(post_f[1]) and float(ppm_g[0]) > float(ppm_g[1])
-        print(f"[3/8 SUBFORMULA (C31 + Na-frag + MDR + POSTERIOR) OK] good_cov={sf_good['subform_cov']:.3f}, c31_cov={sf_c31['subform_cov']:.3f}")
+        mce_caff = score_multi_ce_consistency(caff, 195.088, [(mzs1, its1), (mzs2, its2)], ion_mode=1, tol_ppm=12.0, adduct="[M+H]+")
+        mce_bad = score_multi_ce_consistency("CCCCCCCCCC", 195.088, [(mzs1, its1), (mzs2, its2)], ion_mode=1, tol_ppm=12.0, adduct="[M+H]+")
+        assert mce_caff > mce_bad and np.isfinite(mce_caff)
+        print(f"[3/8 SUBFORMULA (C31 + Na-frag + MDR + POSTERIOR + MCE) OK] good_cov={sf_good['subform_cov']:.3f}, c31_cov={sf_c31['subform_cov']:.3f}, mce={mce_caff:.3f}")
 
-        # [4/8] Contrastive Isomer Judge diagnostic ions + Rank stability flat-column immunity + LOEO unlock
+        # [4/8] Contrastive Isomer Judge diagnostic ions + Rank stability flat/tie-block immunity + LOEO unlock
         cis_scores = score_contrastive_isomers(
             ["Cc1ccc(OC(=O)C)cc1", "CCOC(=O)c1ccccc1"],
             prec_mz=151.0754,
@@ -94,6 +99,18 @@ def main() -> None:
         assert np.allclose(stab["stab_top3_votes"], stab_no_flat["stab_top3_votes"])
         assert np.allclose(stab["stab_loeo_min_mrr"], stab_no_flat["stab_loeo_min_mrr"])
         assert "stab_loeo_min_mrr" in stab and stab["stab_loeo_min_mrr"][1] > stab["stab_loeo_min_mrr"][3]
+
+        # Tied block of >=4 identical scores (e.g. tied isomers or unscored tail zeros) must NOT get top3 votes
+        smat_tied = np.array([
+            [0.9, 0.8],
+            [0.7, 0.9],
+            [0.0, 0.1],
+            [0.0, 0.1],
+            [0.0, 0.1],
+            [0.0, 0.1],
+        ], dtype=np.float64)
+        stab_tied = compute_rank_stability_features(smat_tied)
+        assert np.all(stab_tied["stab_top3_votes"][2:] == 0.0), f"Tied >=4 candidates leaked into top3_votes: {stab_tied['stab_top3_votes']}"
 
         cands = ["R1_WEAK", "R2_STRONG", "R3", "R4"]
         deltas = np.array([-0.5, 1.8, 0.1, -0.3])
@@ -135,10 +152,10 @@ def main() -> None:
             assert req_ds in kmeta["dataset_sources"], f"Missing dataset {req_ds}"
 
         cell_40_src = "".join(nb["cells"][-4]["source"])
-        assert "_v18_mount_offline_kit()" in cell_40_src and "grp.head(4)" in cell_40_src
+        assert "_v18_mount_offline_kit()" in cell_40_src and "grp.head(4)" in cell_40_src and "_add_occ" in cell_40_src and "top_k_analogues=12" in cell_40_src
 
         cell_a_src = "".join(nb["cells"][-3]["source"])
-        assert "DREAMS_UNION_LIB_LOCK = 0.90" in cell_a_src
+        assert "DREAMS_UNION_LIB_LOCK = 0.90" in cell_a_src and "c_idx - 2000" in cell_a_src
         ns_a = {}
         exec(compile(cell_a_src.split("def _apply_v18_lever_a_dreams_union")[0], "cell_a", "exec"), ns_a)
         assert ns_a["DREAMS_UNION_K"] == 8.0 and ns_a["DREAMS_UNION_KC"] == 5.0 and ns_a["DREAMS_UNION_W"] == 0.6
@@ -158,11 +175,19 @@ def main() -> None:
         )
         tk_a = [tautomer_metric_key(s) for s in res_a]
         assert len(tk_a) == len(set(tk_a)) and len(res_a) == 3 and all(np.isfinite(list(cos_a.values())))
-        print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
+        a_max, a_cons = score_candidates_by_analogues_n12(
+            ["CC(=O)Nc1ccc(O)cc1", "CCCCCC"],
+            [(0.90, 5, "CC(=O)Nc1ccc(O)cc1", "A1"), (0.70, 4, "COc1ccc(NC(C)=O)cc1", "A2")],
+            max_analogues=12,
+        )
+        assert a_max[0] > a_max[1] and a_cons[0] > a_cons[1] and np.all(np.isfinite(a_cons))
+        print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 + N12 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
 
-        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS 4263 + tims_w=3.0) + v18_frontier_weights (48f, 0-pop, ertl_np_z>=0, 0 NaNs)
+        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + v18_frontier_weights (52f, 0-pop, ertl_np_z>=0, 0 NaNs)
         v18_cfg = load_v18_frontier_weights()
-        assert len(v18_cfg["feature_names"]) == 48 and v18_cfg["zero_popularity_verified"] is True
+        assert len(v18_cfg["feature_names"]) == 52 and v18_cfg["zero_popularity_verified"] is True
+        for wk_chk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
+            assert len(v18_cfg[wk_chk]) == 52
         import json as _tjson
         import tempfile as _ttmp
         from pathlib import Path as _TPath
@@ -182,9 +207,9 @@ def main() -> None:
         from offline_kit.modules.subformula_feasibility import _candidate_ion_shifts as _t_shifts
         from offline_kit.modules.ultrams_uhead import UltraMSUHeadScorer as _TUHead, score_multi_adduct_ultrams as _t_multi_u
 
-        # Check all 37 Class-3 biochemical transforms compile cleanly
+        # Check all 51 Class-3 biochemical & NP transforms compile cleanly
         rxns_c3 = _t_rxns()
-        assert len(rxns_c3) >= 37, f"Expected >=37 Class-3 reactions, got {len(rxns_c3)}"
+        assert len(rxns_c3) >= 51, f"Expected >=51 Class-3 reactions, got {len(rxns_c3)}"
 
         # Check [F+NH4]+ and [F+HCOO]- subformula shifts
         nh4_sh = _t_shifts(ion_mode=1, adduct="[M+NH4]+")
@@ -288,11 +313,25 @@ def main() -> None:
                     },
                 }
             }))
-            (_wk / "vt_lists.json").write_text(_tjson.dumps({"M_DN": {"smiles": ["COc1ccccc1"]}}))
+            (_wk / "vt_lists.json").write_text(_tjson.dumps({
+                "M_DN": {"smiles": ["COc1ccccc1"]},
+                "M_ISO": {
+                    "keys": [tautomer_metric_key(_c_eb), tautomer_metric_key(_c_pt), tautomer_metric_key(_c_i3), tautomer_metric_key(_c_i4)],
+                    "s": [[0.92, 0.88], [0.22, 0.25], [0.18, 0.20], [0.15, 0.14]],
+                    "tower_fz": [1.5, -0.5, -0.5, -0.5],
+                },
+            }))
+            _tpd.DataFrame([
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_eb), "neural_score": 0.90},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "neural_score": 0.25},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_i3), "neural_score": 0.20},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_i4), "neural_score": 0.15},
+            ]).to_parquet(_wk / "neural_candidate_features.parquet", index=False)
             (_wk / "extlib_1m_analogues.json").write_text(_tjson.dumps({"M_DN": [[0.85, 4, "Oc1ccccc1", 14.01565]]}))
             _tpd.DataFrame([
-                {"molecule_id": "M_EXT", "metric_key": tautomer_metric_key(_c_caf), "main_rank": 1, "engine2_rank": 1},
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "main_rank": 1, "engine2_rank": 2},
+                {"molecule_id": "M_EXT", "metric_key": tautomer_metric_key(_c_caf), "main_rank": 1, "engine2_rank": 1, "pubchem_rank": 1},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "main_rank": 1, "engine2_rank": 2, "pubchem_rank": 2},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_eb), "main_rank": 2, "engine2_rank": 1, "pubchem_rank": 1},
             ]).to_parquet(_wk / "frozen_candidate_evidence.parquet", index=False)
             _tpd.DataFrame([{"molecule_id": "M_ISO", "new_promote": True}]).to_csv(_wk / "pubchem_promotion_audit.csv", index=False)
 
@@ -329,6 +368,11 @@ def main() -> None:
                 super().__init__()
                 self.uhead_head = _nn.Sequential(_nn.Linear(256 + 4263, 64), _nn.BatchNorm1d(64), _nn.Linear(64, 1))
 
+        class _NestedBNUHead(_nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.net = _nn.Sequential(_nn.Linear(256 + 679, 32), _nn.BatchNorm1d(32), _nn.Linear(32, 1))
+
         with _tf.TemporaryDirectory() as td:
             td_p = _P(td)
             u_dual_p = td_p / "uhead_dual.pt"
@@ -343,17 +387,28 @@ def main() -> None:
             sc_joint = UltraMSUHeadScorer(u_joint_p, tims_w=3.0)
             assert sc_joint.is_ready and sc_joint.mode == "joint_mlp_cpu_fp32" and sc_joint.mol_dim == 4263
 
+            m_n = _NestedBNUHead()
+            m_n.eval()
+            u_nest_p = td_p / "uhead_nest.pt"
+            _th.save({"ema_state_dict": m_n.state_dict(), "config": {"spec_dim": 256, "mol_dim": 679}}, u_nest_p)
+            sc_nest = UltraMSUHeadScorer(u_nest_p, tims_w=3.0)
+            assert sc_nest.is_ready and sc_nest.mode == "joint_mlp_cpu_fp32" and sc_nest.mol_dim == 679
+
             sample_cands = ["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CC(=O)Nc1ccc(O)cc1", "CC(=O)Oc1ccccc1C(=O)O"]
             mzs_b = np.array([110.071, 138.066, 195.088], dtype=np.float64)
             its_b = np.array([0.4, 0.9, 1.0], dtype=np.float64)
             raw_d, z_d = sc_dual.score_candidates(sample_cands, 195.088, mzs_b, its_b, ion_mode=1, is_timstof=True)
             raw_nt, _ = sc_dual.score_candidates(sample_cands, 195.088, mzs_b, its_b, ion_mode=1, is_timstof=False)
             assert np.max(np.abs(raw_d)) > np.max(np.abs(raw_nt)), "tims_w=3.0 must differentiate timsTOF vs non-timsTOF raw score scale!"
+            raw_mt, _, _ = _t_multi_u(sc_dual, sample_cands, [(195.088, mzs_b, its_b, 1, True, 1.0)], timstof_ppm_corr=0.0)
+            raw_mnt, _, _ = _t_multi_u(sc_dual, sample_cands, [(195.088, mzs_b, its_b, 1, False, 1.0)], timstof_ppm_corr=0.0)
+            assert np.max(np.abs(raw_mt)) > np.max(np.abs(raw_mnt)), "score_multi_adduct_ultrams must pass tims_w=3.0 weight!"
             raw_j, z_j = sc_joint.score_candidates(sample_cands, 195.088, mzs_b, its_b, ion_mode=1, is_timstof=True)
-            assert np.all(np.isfinite(raw_d)) and np.all(np.isfinite(z_d)) and np.all(np.isfinite(raw_j)) and np.all(np.isfinite(z_j))
+            raw_n, z_n = sc_nest.score_candidates(sample_cands, 195.088, mzs_b, its_b, ion_mode=1, is_timstof=True)
+            assert np.all(np.isfinite(raw_d)) and np.all(np.isfinite(z_d)) and np.all(np.isfinite(raw_j)) and np.all(np.isfinite(z_j)) and np.all(np.isfinite(raw_n)) and np.all(np.isfinite(z_n))
             deltas_b = score_v18_frontier_features({"ultrams_uhead_z": z_d, "ultrams_uhead_raw": raw_d}, regime="sparse", weights_cfg=v18_cfg)
             assert np.all(np.isfinite(deltas_b))
-            print(f"[6/8 LEVER B ULTRAMS CPU FP32 (48f + BN + 4263 + tims_w) OK] dual={sc_dual.mode}, joint={sc_joint.mode}, 0 NaNs")
+            print(f"[6/8 LEVER B ULTRAMS CPU FP32 (52f + NestedBN + 4263 + tims_w) OK] dual={sc_dual.mode}, joint={sc_joint.mode}, nest={sc_nest.mode}, 0 NaNs")
 
         # [7/8] LEVER C: Trigger gate + <=12 ppm mass filter + biochemical/regioisomer synthesis + rank3+/tail injection
         assert should_trigger_denovo(0.69, 0.51) is True
@@ -370,6 +425,17 @@ def main() -> None:
             timstof_ppm_corr=0.0,
         )
         assert len(feas_c) == 1 and feas_c[0]["ppm_error"] <= 12.0
+        feas_nh4 = filter_mass_feasible_smiles(
+            ["O=C(OCC)c1ccccc1"],
+            precursor_mz=168.1019,
+            adduct="[M+NH4]+",
+            ms2_mzs=np.array([105.0335, 140.0706]),
+            ms2_intens=np.array([1.0, 0.5]),
+            ion_mode=1,
+            ppm_tol=12.0,
+            timstof_ppm_corr=0.0,
+        )
+        assert len(feas_nh4) == 1 and feas_nh4[0]["subform_score"] > 0.7, f"[M+NH4]+ adduct dropped in filter_mass_feasible_smiles: {feas_nh4}"
         synth_c = synthesize_class3_mass_feasible_candidates(
             precursor_mz=109.06479,
             adduct="[M+H]+",

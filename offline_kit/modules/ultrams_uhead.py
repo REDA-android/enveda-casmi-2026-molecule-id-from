@@ -80,7 +80,7 @@ def compute_morgan_bits(mol_or_smiles: Any, n_bits: int = 2048, radius: int = 2)
 def compute_mol_features(mol_or_smiles: Any, n_bits: int = 2048, radius: int = 2) -> np.ndarray:
     """Compute Morgan bits or Morgan+MACCS167 concatenation matching checkpoint `mol_dim`."""
     n_bits = int(n_bits)
-    if n_bits in (2215, 4263):
+    if n_bits > 512 and (n_bits - 167) in (512, 1024, 2048, 4096):
         m_bits = n_bits - 167
         mol = (
             Chem.MolFromSmiles(str(mol_or_smiles))
@@ -187,8 +187,9 @@ def _build_sequential_from_sub(
         prev_out = int(w.shape[0])
 
         stem = wk[: -len(".weight")]
-        if stem.isdigit():
-            nxt_stem = str(int(stem) + 1)
+        stem_parts = stem.split(".")
+        if stem_parts[-1].isdigit():
+            nxt_stem = ".".join([*stem_parts[:-1], str(int(stem_parts[-1]) + 1)])
             rm_k = f"{nxt_stem}.running_mean"
             rv_k = f"{nxt_stem}.running_var"
             nw_k = f"{nxt_stem}.weight"
@@ -354,8 +355,13 @@ class UltraMSUHeadScorer:
         sd = (
             obj.get("uhead_state_dict")
             or obj.get("head_state_dict")
+            or obj.get("ema_state_dict")
             or obj.get("model_state_dict")
             or obj.get("state_dict")
+            or obj.get("state")
+            or obj.get("uhead")
+            or obj.get("weights")
+            or obj.get("params")
             or obj.get("model")
         )
         if sd is None and all(isinstance(k, str) and hasattr(v, "shape") for k, v in obj.items()):
@@ -367,6 +373,13 @@ class UltraMSUHeadScorer:
         if not isinstance(sd, dict):
             self.mode = "empty_state_dict"
             return
+
+        if "temperature" not in cfg and "logit_scale" in sd and isinstance(sd["logit_scale"], torch.Tensor):
+            try:
+                ls = float(sd["logit_scale"].detach().cpu().float().item())
+                self.temperature = float(min(100.0, max(1e-2, math.exp(ls))))
+            except Exception:
+                pass
 
         self.metadata["n_tensors"] = len(sd)
         top_prefixes: list[str] = []
@@ -380,12 +393,12 @@ class UltraMSUHeadScorer:
         auto_mol_prefs = [p for p in top_prefixes if any(t in p.lower() for t in ("mol", "fp", "cand", "chem", "struct"))]
         spec_net, spec_in = _extract_mlp_from_state_dict(
             sd,
-            ["spec_net", "spec_tower", "spec_proj", "spec_head", "spectrum_encoder", "ms_proj", *auto_spec_prefs],
+            ["spec_net", "spec_tower", "spec_proj", "spec_head", "spectrum_encoder", "spec_encoder", "ms_proj", *auto_spec_prefs],
             activation=self.activation,
         )
         mol_net, mol_in = _extract_mlp_from_state_dict(
             sd,
-            ["mol_net", "mol_tower", "mol_proj", "mol_head", "fp_head", "fp_proj", "cand_proj", *auto_mol_prefs],
+            ["mol_net", "mol_tower", "mol_proj", "mol_head", "mol_encoder", "fp_head", "fp_proj", "cand_proj", *auto_mol_prefs],
             activation=self.activation,
         )
         if spec_net is not None and mol_net is not None and spec_in and mol_in:
@@ -514,8 +527,8 @@ def score_multi_adduct_ultrams(
     """Score multiple adduct groups for one molecule and return (primary_raw, primary_z, multi_adduct_z).
 
     Each item in `adduct_spectra` is `(precursor_mz, mzs, intens, ion_mode, is_timstof, quality_weight)`,
-    ordered primary-first. When >=2 adduct groups exist, computes a quality-weighted cross-adduct
-    z-score capturing independent secondary-polarity/adduct confirmation.
+    ordered primary-first. Weights Bruker timsTOF spectra by `scorer.tims_w` (`3.0`) relative to
+    non-timsTOF (`1.0`) when >=2 adduct groups exist.
     """
     n = len(candidate_smiles)
     zeros = np.zeros(n, dtype=np.float64)
@@ -534,8 +547,9 @@ def score_multi_adduct_ultrams(
     if len(adduct_spectra) == 1:
         return raw_0, z_0, z_0.copy()
 
-    acc_z = z_0 * max(0.1, float(adduct_spectra[0][5]))
-    acc_w = max(0.1, float(adduct_spectra[0][5]))
+    w0 = max(0.1, float(adduct_spectra[0][5])) * (float(scorer.tims_w) if bool(adduct_spectra[0][4]) else 1.0)
+    acc_z = z_0 * w0
+    acc_w = w0
     for pmz, mzs, its, ion_m, is_t, qw in adduct_spectra[1:3]:
         _, z_g = scorer.score_candidates(
             candidate_smiles,
@@ -546,7 +560,7 @@ def score_multi_adduct_ultrams(
             is_timstof=bool(is_t),
             timstof_ppm_corr=float(timstof_ppm_corr),
         )
-        w = max(0.1, float(qw))
+        w = max(0.1, float(qw)) * (float(scorer.tims_w) if bool(is_t) else 1.0)
         acc_z += w * z_g
         acc_w += w
     multi_z = acc_z / max(acc_w, 1e-12)

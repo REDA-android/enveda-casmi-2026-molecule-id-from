@@ -80,6 +80,7 @@ def filter_mass_feasible_smiles(
             ms2_mzs=np.asarray(ms2_mzs, dtype=np.float64),
             ms2_intens=np.asarray(ms2_intens, dtype=np.float64),
             ion_mode=int(ion_mode),
+            adduct=str(adduct),
             tol_ppm=float(ppm_tol),
         )
         if float(sf["unexplained_major"]) > float(max_unexplained_major):
@@ -160,6 +161,20 @@ def _compiled_class3_reactions() -> list[tuple[str, float, Any]]:
         ("decarboxylation", -43.989829, "[c,C:1]C(=O)[OX2H1,OX1-]>>[*:1]"),
         ("formylation", 27.994915, "[c,N,O;H1,H2:1]>>[*:1]C=O"),
         ("ethylation", 28.031300, "[OX2H1:1]>>[O:1]CC"),
+        ("C_O_ketone_reduction", 2.015650, "[CX3:1]=[OX1:2]>>[CH1:1][OX2H1:2]"),
+        ("CHOH_ketone_oxidation", -2.015650, "[CX4;H1,H2:1][OX2H1:2]>>[C:1]=[O:2]"),
+        ("O_sinapoylation", 206.057909, "[OX2H1:1]>>[O:1]C(=O)/C=C/c1cc(OC)c(O)c(OC)c1"),
+        ("desinapoylation", -206.057909, "[OX2:1]C(=O)C=Cc1cc(OC)c(O)c(OC)c1>>[OX2H1:1]"),
+        ("O_benzoylation", 104.026215, "[OX2H1:1]>>[O:1]C(=O)c1ccccc1"),
+        ("debenzoylation", -104.026215, "[OX2:1]C(=O)c1ccccc1>>[OX2H1:1]"),
+        ("O_tigloylation", 82.041865, "[OX2H1:1]>>[O:1]C(=O)/C(=C/C)/C"),
+        ("O_isovalerylation", 84.057515, "[OX2H1:1]>>[O:1]C(=O)CC(C)C"),
+        ("O_rutinosylation", 308.110732, "[OX2H1:1]>>[O:1]C1OC(COC2OC(C)C(O)C(O)C2O)C(O)C(O)C1O"),
+        ("derutinosylation", -308.110732, "[OX2:1]C1OC(COC2OC(C)C(O)C(O)C2O)C(O)C(O)C1O>>[OX2H1:1]"),
+        ("O_succinylation", 100.016044, "[OX2H1:1]>>[O:1]C(=O)CCC(=O)O"),
+        ("chlorination", 33.961028, "[c;H1:1]>>[c:1]Cl"),
+        ("dechlorination", -33.961028, "[c,C:1]Cl>>[*:1]"),
+        ("methylenation_catechol", 12.000000, "[OX2H1:1]-[c:2]:[c:3]-[OX2H1:4]>>[c:2]1:[c:3]-[O:4]-C-[O:1]-1"),
     ]
     out: list[tuple[str, float, Any]] = []
     for name, dm, rsmarts in specs:
@@ -239,12 +254,35 @@ class Class3DeNovoGenerator:
         self.device = str(device)
         self.mode: str = "uninitialized"
         self.model: Any = None
+        self.helper_module: Any = None
         self.vocab: dict[str, Any] = {}
         self.id_to_tok: dict[int, str] = {}
         self.config: dict[str, Any] = {}
         self.metadata: dict[str, Any] = {}
         if self.checkpoint_path is not None and self.checkpoint_path.is_file():
+            self._load_adjacent_decoder(self.checkpoint_path)
             self._load_checkpoint(self.checkpoint_path)
+
+    def _load_adjacent_decoder(self, path: Path) -> None:
+        import importlib.util
+
+        for mod_name in ("decode.py", "inference.py", "dn_model.py", "model.py", "decoder.py", "generate.py"):
+            mp = path.parent / mod_name
+            if not mp.is_file():
+                continue
+            try:
+                spec = importlib.util.spec_from_file_location(f"_ok_c3_{mp.stem}", str(mp))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if any(
+                        callable(getattr(mod, fn, None))
+                        for fn in ("generate_smiles", "decode_spectrum", "decode", "generate")
+                    ):
+                        self.helper_module = mod
+                        return
+            except Exception:
+                continue
 
     def _load_adjacent_vocab(self, path: Path) -> None:
         if self.vocab:
@@ -388,6 +426,35 @@ class Class3DeNovoGenerator:
         if seed_smiles:
             raw_smiles.extend(str(s) for s in seed_smiles)
 
+        if self.helper_module is not None:
+            for fn_name in ("generate_smiles", "decode_spectrum", "decode", "generate"):
+                fn = getattr(self.helper_module, fn_name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    gen = fn(
+                        precursor_mz=float(precursor_mz),
+                        adduct=str(adduct),
+                        ms2_mzs=np.asarray(ms2_mzs, dtype=np.float32),
+                        ms2_intens=np.asarray(ms2_intens, dtype=np.float32),
+                        ion_mode=int(ion_mode),
+                        num_return_sequences=int(num_return_sequences),
+                        checkpoint_path=str(self.checkpoint_path) if self.checkpoint_path else None,
+                    )
+                    if isinstance(gen, (list, tuple)):
+                        raw_smiles.extend(str(x) for x in gen)
+                        break
+                except TypeError:
+                    try:
+                        gen = fn(np.asarray(ms2_mzs, dtype=np.float32), np.asarray(ms2_intens, dtype=np.float32), float(precursor_mz))
+                        if isinstance(gen, (list, tuple)):
+                            raw_smiles.extend(str(x) for x in gen)
+                            break
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
         if self.model is not None and callable(getattr(self.model, "generate_smiles", None)):
             try:
                 gen = self.model.generate_smiles(
@@ -523,6 +590,7 @@ def synthesize_class3_mass_feasible_candidates(
         max_unexplained_major=max_unexp,
     )
     if feasible:
+        from .adduct_physics import score_adduct_chemical_prior
         from .frag_evidence import score_bond_cleavage_evidence
 
         for row_f in feasible:
@@ -534,8 +602,15 @@ def synthesize_class3_mass_feasible_candidates(
                 ion_mode=int(ion_mode),
                 adduct=str(adduct),
             )
+            acp = float(score_adduct_chemical_prior(row_f["smiles"], [str(adduct)]))
             row_f["frag_ev_asym"] = float(fe["frag_ev_asym"])
-            row_f["_rank_score"] = float(row_f["subform_score"]) + 0.35 * float(fe["frag_ev_asym"])
+            row_f["adduct_chem_prior"] = acp
+            row_f["_rank_score"] = (
+                float(row_f["subform_score"])
+                + 0.35 * float(fe["frag_ev_asym"])
+                + 0.10 * acp
+                - 0.005 * float(row_f["ppm_error"])
+            )
         feasible.sort(key=lambda r: (-r["_rank_score"], r["ppm_error"]))
     return feasible[: int(max_candidates)]
 

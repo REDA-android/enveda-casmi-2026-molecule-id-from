@@ -8,7 +8,11 @@ from .adduct_physics import (
     precursor_mz_from_neutral,
     score_adduct_chemical_prior,
 )
-from .analogue_transfer import scan_extlib_exact_and_analogues, score_candidates_by_analogues
+from .analogue_transfer import (
+    scan_extlib_exact_and_analogues,
+    score_candidates_by_analogues,
+    score_candidates_by_analogues_n12,
+)
 from .biochem_derivative import score_candidates_by_biochem_derivatives
 from .contrastive_isomer_judge import score_contrastive_isomers
 from .frag_evidence import compute_isotope_m2_match, score_bond_cleavage_evidence
@@ -35,7 +39,11 @@ from .spectrum_prep import (
     spectral_entropy,
     spectral_entropy_similarity,
 )
-from .subformula_feasibility import compute_formula_posterior, score_subformula_feasibility
+from .subformula_feasibility import (
+    compute_formula_posterior,
+    score_multi_ce_consistency,
+    score_subformula_feasibility,
+)
 from .tanimoto_consensus import calibrate_intra_query, compute_intra_query_features, tanimoto_consensus_rerank
 from .transductive_network import build_test_molecular_network, propagate_network_consensus
 
@@ -73,9 +81,11 @@ __all__ = [
     "score_bond_cleavage_evidence",
     "score_candidate_intrinsic",
     "score_candidates_by_analogues",
+    "score_candidates_by_analogues_n12",
     "score_candidates_by_biochem_derivatives",
     "score_contrastive_isomers",
     "score_mol_magma_asymmetric",
+    "score_multi_ce_consistency",
     "score_neutral_loss_specificity",
     "score_subformula_feasibility",
     "spectral_entropy",
