@@ -31,6 +31,7 @@ from .peak_diff_nl import extract_p2p_nl_obs, score_p2p_nl_diffs
 from .rank_stability import (
     compute_family_rank_product,
     compute_rank_stability_features,
+    compute_same_formula_isomer_consensus,
     support_gated_rerank,
 )
 from .smiles_validation import canonicalize_and_key, tautomer_metric_key, validate_and_dedup_top25
@@ -67,6 +68,7 @@ __all__ = [
     "compute_isotope_m2_match",
     "compute_multi_adduct_ppm_gauss",
     "compute_rank_stability_features",
+    "compute_same_formula_isomer_consensus",
     "deisotope_ms2_peaks",
     "detect_isotope_m2_signature",
     "ertl_np_and_sa",

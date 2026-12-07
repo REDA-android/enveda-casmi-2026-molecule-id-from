@@ -193,10 +193,10 @@ def main() -> None:
         assert a_max[0] > a_max[1] and a_cons[0] > a_cons[1] and np.all(np.isfinite(a_cons))
         print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 + N12 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
 
-        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + FIORA + p2p_nl + v18_frontier_weights (65f, 0-pop, ertl_np_z>=0, 0 NaNs)
+        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + FIORA + p2p_nl + v18_frontier_weights (66f, 0-pop, ertl_np_z>=0, 0 NaNs)
         v18_cfg = load_v18_frontier_weights()
-        assert len(v18_cfg["feature_names"]) == 65 and v18_cfg["zero_popularity_verified"] is True
-        for req_f65 in (
+        assert len(v18_cfg["feature_names"]) == 66 and v18_cfg["zero_popularity_verified"] is True
+        for req_f66 in (
             "family_rank_prod_z",
             "fiora_cos_z",
             "fiora_raw",
@@ -206,10 +206,11 @@ def main() -> None:
             "core_tversky_z",
             "neural_cos_fp_z",
             "neg_neural_std_z",
+            "same_formula_isomer_z",
         ):
-            assert req_f65 in v18_cfg["feature_names"], f"Missing {req_f65}"
+            assert req_f66 in v18_cfg["feature_names"], f"Missing {req_f66}"
         for wk_chk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
-            assert len(v18_cfg[wk_chk]) == 65
+            assert len(v18_cfg[wk_chk]) == 66
         import json as _tjson
         import tempfile as _ttmp
         from pathlib import Path as _TPath
@@ -221,6 +222,7 @@ def main() -> None:
             compute_family_rank_product as _t_fam_rp,
             compute_isotope_m2_match as _t_m2_match,
             compute_multi_adduct_ppm_gauss as _t_ma_gauss,
+            compute_same_formula_isomer_consensus as _t_sf_iso,
             deisotope_ms2_peaks as _t_deiso,
             detect_isotope_m2_signature as _t_detect_m2,
             extract_p2p_nl_obs as _t_p2p_obs,
@@ -254,17 +256,22 @@ def main() -> None:
         )
         assert bio_gal["biochem_hit"][0] == 1.0 and bio_gal["biochem_hit"][1] == 0.0
 
-        # Check orthogonal family rank-product consensus
+        # Check orthogonal family rank-product consensus & pure same-formula isomer consensus
         frp = _t_fam_rp([
             _tnp.array([0.1, 0.9, 0.5, 0.2]),
             _tnp.array([0.2, 0.8, 0.4, 0.1]),
             _tnp.array([0.3, 0.7, 0.6, 0.0]),
         ])
         assert frp.shape == (4,) and _tnp.all(_tnp.isfinite(frp)) and float(frp[1]) > float(frp[2]) > float(frp[0])
+        sf_iso = _t_sf_iso(
+            ["O=C(OCC)c1ccccc1", "CC(=O)Oc1ccc(C)cc1", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"],
+            [(0.7, _tnp.array([1.5, -1.5, 0.2])), (0.3, _tnp.array([1.0, -1.0, 0.5]))],
+        )
+        assert sf_iso[0] > sf_iso[1] and abs(float(sf_iso[2])) < 1e-9
 
-        # Check all >=51 Class-3 biochemical & NP transforms compile cleanly
+        # Check all >=56 Class-3 biochemical & NP transforms compile cleanly
         rxns_c3 = _t_rxns()
-        assert len(rxns_c3) >= 51, f"Expected >=51 Class-3 reactions, got {len(rxns_c3)}"
+        assert len(rxns_c3) >= 56, f"Expected >=56 Class-3 reactions, got {len(rxns_c3)}"
 
         # Check [F+NH4]+ and [F+HCOO]- subformula shifts & multi-adduct ppm Gauss
         nh4_sh = _t_shifts(ion_mode=1, adduct="[M+NH4]+")
@@ -590,6 +597,9 @@ def main() -> None:
                 "    for mid, cands in cands_map.items():\n"
                 "        if mid == 'M4':\n"
                 "            out[mid] = {c: (0.94 if 'O=C(O)' in c else 0.12) for c in cands}\n"
+                "        elif mid == 'M5':\n"
+                "            has_mh_proxy = ((te['molecule_id'] == 'M5') & (te['adduct'] == '[M+H]+')).any()\n"
+                "            out[mid] = {c: (0.91 if (has_mh_proxy and 'OCC' in c) else 0.15) for c in cands}\n"
                 "        else:\n"
                 "            out[mid] = {c: 0.50 for c in cands}\n"
                 "    if checkpoint_path:\n"
@@ -607,6 +617,7 @@ def main() -> None:
                     {"molecule_id": "M2", "precursor_mz": 150.0560, "adduct": "[M-H]-", "ms2_mzs": [107.037], "ms2_normalized_intensities": [1.0]},
                     {"molecule_id": "M3", "precursor_mz": 195.08736, "adduct": "[M+H]+", "ms2_mzs": [110.071, 138.066, 195.087], "ms2_normalized_intensities": [0.8, 1.0, 0.7]},
                     {"molecule_id": "M4", "precursor_mz": 137.0244, "adduct": "[M-H]-", "ms2_mzs": [45.0000, 53.0397, 63.0240, 65.0397, 75.0240, 93.0346, 137.0244], "ms2_normalized_intensities": [0.08, 0.10, 0.12, 0.35, 0.15, 1.0, 0.40]},
+                    {"molecule_id": "M5", "precursor_mz": 168.1019, "adduct": "[M+NH4]+", "ms2_mzs": [105.0335, 140.0706], "ms2_normalized_intensities": [1.0, 0.5]},
                 ]
             )
             te_df.to_parquet(in_dir / "comp" / "test.parquet", index=False)
@@ -617,10 +628,11 @@ def main() -> None:
                     {"molecule_id": "M2", "smiles": "CC(=O)Nc1ccc(O)cc1;CC(O)=Nc1ccc(O)cc1;CC(=O)Oc1ccccc1C(=O)O"},
                     {"molecule_id": "M3", "smiles": "CC#N;CCC;CCCC"},
                     {"molecule_id": "M4", "smiles": "O=COc1ccc(O)cc1;O=C(O)c1ccccc1O;Oc1ccc(C=O)cc1O;Oc1ccccc1"},
+                    {"molecule_id": "M5", "smiles": "CC(=O)Oc1ccc(C)cc1;O=C(OCC)c1ccccc1"},
                 ]
             )
             sub_init.to_csv(work_dir / "submission.csv", index=False)
-            _json.dump({"M1": 0.96, "M2": 0.74, "M3": 0.45, "M4": 0.42}, open(work_dir / "base_regime_meta.json", "w"))
+            _json.dump({"M1": 0.96, "M2": 0.74, "M3": 0.45, "M4": 0.42, "M5": 0.55}, open(work_dir / "base_regime_meta.json", "w"))
             _json.dump(
                 {
                     "M2": {tautomer_metric_key("CC(=O)Nc1ccc(O)cc1"): 0.85},
@@ -634,6 +646,22 @@ def main() -> None:
             )
             _json.dump({"M2": [(0.81, 5, "CC(=O)Nc1ccc(O)cc1", "GNPS")]}, open(work_dir / "extlib_1m_analogues.json", "w"))
             _json.dump({"M2": [("M1", 0.78, 5)]}, open(work_dir / "test_molnet_edges.json", "w"))
+            _json.dump({"M5": [("M1", 0.76)]}, open(work_dir / "n1c_edges.json", "w"))
+            _json.dump(
+                {
+                    "M5": {
+                        "keys": [tautomer_metric_key("O=C(OCC)c1ccccc1")],
+                        "smiles": ["O=C(OCC)c1ccccc1"],
+                        "s": [1.8],
+                        "nb": [0.9],
+                        "tower_keys": [tautomer_metric_key("CC(=O)Oc1ccc(C)cc1"), tautomer_metric_key("O=C(OCC)c1ccccc1")],
+                        "tower_fz": [-1.2, 2.4],
+                        "fz_mean": 0.5,
+                        "fz_sd": 1.0,
+                    }
+                },
+                open(work_dir / "vt_lists.json", "w"),
+            )
 
             ns_b = {}
             cell_b_src = "".join(nb["cells"][-2]["source"])
@@ -646,8 +674,10 @@ def main() -> None:
             ns_c["_apply_v18_lever_c_denovo_and_finalize"](input_root=str(in_dir), root_dir=str(work_dir))
 
             final_sub = _pd.read_csv(work_dir / "submission.csv", dtype=str)
-            assert len(final_sub) == 4 and (work_dir / "submission.parquet").is_file()
+            assert len(final_sub) == 5 and (work_dir / "submission.parquet").is_file()
             assert (work_dir / "v18_fiora_scores.json").is_file()
+            fiora_saved = _json.loads((work_dir / "v18_fiora_scores.json").read_text(encoding="utf-8"))
+            assert "M5" in fiora_saved and fiora_saved["M5"].get("O=C(OCC)c1ccccc1", 0.0) > 0.85, f"M5 [M+NH4]+ FIORA proxy failed: {fiora_saved}"
             m1_cands = final_sub.loc[final_sub.molecule_id == "M1", "smiles"].iloc[0].split(";")
             m2_cands = final_sub.loc[final_sub.molecule_id == "M2", "smiles"].iloc[0].split(";")
             m3_cands = final_sub.loc[final_sub.molecule_id == "M3", "smiles"].iloc[0].split(";")
@@ -658,7 +688,7 @@ def main() -> None:
                 f"M3 Class-3 De Novo tail injection failed: {m3_cands}"
             )
             assert m4_cands[0] == "O=C(O)c1ccccc1O", f"M4 FIORA [M-H]- ICE-blind Rank-1 unlock failed: {m4_cands}"
-            print(f"[8/8 E2E NOTEBOOK CELLS 42+43 OK] M1_locked=True | M2_taut_dedup={len(m2_cands)} | M3_cands={m3_cands} | M4_fiora_r1={m4_cands[0]}")
+            print(f"[8/8 E2E NOTEBOOK CELLS 42+43 OK] M1_locked=True | M2_taut_dedup={len(m2_cands)} | M3_cands={m3_cands} | M4_fiora_r1={m4_cands[0]} | M5_proxy_fiora={fiora_saved['M5'].get('O=C(OCC)c1ccccc1')}")
     finally:
         sys.modules.pop("fiora_score", None)
         socket.socket.connect = orig_conn

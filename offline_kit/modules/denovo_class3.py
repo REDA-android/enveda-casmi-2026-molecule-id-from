@@ -182,6 +182,11 @@ def _compiled_class3_reactions() -> list[tuple[str, float, Any]]:
         ("hydroxyl_plus_glucuronidation", 192.027003, "[c;H1:1]>>[c:1]OC1OC(C(=O)O)C(O)C(O)C1O"),
         ("hydroxyl_plus_glucosylation", 178.047738, "[c;H1:1]>>[c:1]O[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O"),
         ("demethyl_plus_ortho_hydroxyl", 1.979265, "[c:1]([OX2:2][CH3]):[c;H1:3]>>[c:1]([OX2H1:2]):[c:3][OX2H1]"),
+        ("O_deethylation", -28.031300, "[OX2:1][CH2][CH3]>>[O:1]"),
+        ("N_deethylation", -28.031300, "[NX3:1][CH2][CH3]>>[N:1]"),
+        ("C_glucosylation", 162.052824, "[c;H1:1]>>[c:1][C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O"),
+        ("demethyl_plus_sulfation", 65.941165, "[OX2:1][CH3]>>[O:1]S(=O)(=O)O"),
+        ("oxidative_decarboxylation", -27.994915, "[c:1]C(=O)[OX2H1,OX1-]>>[c:1]O"),
     ]
     out: list[tuple[str, float, Any]] = []
     for name, dm, rsmarts in specs:

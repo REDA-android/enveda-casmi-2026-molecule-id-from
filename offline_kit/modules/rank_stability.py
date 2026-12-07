@@ -172,6 +172,66 @@ def compute_family_rank_product(family_scores: Sequence[np.ndarray]) -> np.ndarr
     return np.nan_to_num(np.clip((rp_raw - float(np.mean(rp_raw))) / sd, -4.0, 4.0), nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def compute_same_formula_isomer_consensus(
+    cand_smiles: Sequence[str],
+    expert_weights_and_scores: Sequence[tuple[float, np.ndarray]],
+    mol_cache: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Zero-centered same-formula isomer consensus across active fragmentation/forward experts.
+
+    Scores each candidate strictly relative to same-formula isomers in `cand_smiles` (candidates
+    whose molecular formula is unique in the shortlist receive `0.0`, eliminating formula bias).
+    """
+    from rdkit import Chem
+    from rdkit.Chem import rdMolDescriptors
+
+    n = len(cand_smiles)
+    out = np.zeros(n, dtype=np.float64)
+    if n < 2 or not expert_weights_and_scores:
+        return out
+
+    active: list[tuple[float, np.ndarray]] = []
+    for w, raw in expert_weights_and_scores:
+        if float(w) <= 0.0:
+            continue
+        arr = np.asarray(raw, dtype=np.float64)
+        if len(arr) != n:
+            continue
+        fin = np.isfinite(arr)
+        if int(np.sum(fin)) < 2 or float(np.ptp(arr[fin])) <= 1e-8:
+            continue
+        active.append((float(w), np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)))
+    if not active:
+        return out
+
+    w_sum = sum(w for w, _ in active)
+    comb = np.zeros(n, dtype=np.float64)
+    for w, arr in active:
+        comb += (w / max(w_sum, 1e-12)) * arr
+
+    cache = mol_cache if mol_cache is not None else {}
+    by_form: dict[str, list[int]] = {}
+    for idx, sm in enumerate(cand_smiles):
+        mol = cache.get(sm) if sm in cache else Chem.MolFromSmiles(str(sm))
+        if sm not in cache:
+            cache[sm] = mol
+        if mol is None:
+            continue
+        form = rdMolDescriptors.CalcMolFormula(mol)
+        by_form.setdefault(form, []).append(idx)
+
+    for idxs in by_form.values():
+        if len(idxs) < 2:
+            continue
+        sub = comb[idxs]
+        sd = float(np.std(sub))
+        if sd > 1e-8 and np.isfinite(sd):
+            z_sub = np.clip((sub - float(np.mean(sub))) / sd, -3.0, 3.0)
+            for k_i, orig_i in enumerate(idxs):
+                out[orig_i] = float(z_sub[k_i])
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def support_gated_rerank(
     top25: Sequence[str],
     combined_deltas: np.ndarray,

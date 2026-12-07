@@ -47,6 +47,7 @@ from offline_kit.modules import (
     compute_isotope_m2_match,
     compute_multi_adduct_ppm_gauss,
     compute_rank_stability_features,
+    compute_same_formula_isomer_consensus,
     deisotope_ms2_peaks,
     detect_isotope_m2_signature,
     extract_p2p_nl_obs,
@@ -832,12 +833,17 @@ def _apply_v18_lever_a_dreams_union():
         pool_rows = list(dict.fromkeys([rows_c[k] for k in valid] + win))
         js_use = [j for j in js if q_npeaks[j] >= 2] or js
         mv_norm = _bnorm(_du_np.asarray(mv[pool_rows], dtype=_du_np.float32))
-        cosmap = {{}}
+        cos_max = _du_np.full(len(pool_rows), -9.0, dtype=_du_np.float64)
+        cos_sum = _du_np.zeros(len(pool_rows), dtype=_du_np.float64)
         for j in js_use:
-            c = mv_norm @ zn[j] / NB
-            for r, s in zip(pool_rows, c):
-                if s > cosmap.get(int(r), -9.0):
-                    cosmap[int(r)] = float(s)
+            c = (mv_norm @ zn[j] / NB).astype(_du_np.float64)
+            cos_max = _du_np.maximum(cos_max, c)
+            cos_sum += c
+        if len(js_use) >= 2:
+            cos_agg = 0.75 * cos_max + 0.25 * (cos_sum / float(len(js_use)))
+        else:
+            cos_agg = cos_max
+        cosmap = {{int(r): float(s) for r, s in zip(pool_rows, cos_agg)}}
         chain_cos = [cosmap.get(int(rows_c[k]), -1.0) if rows_c[k] is not None else -1.0 for k in range(len(cands))]
         # Deduplicate extra pool hits by tautomer_metric_key up to DREAMS_UNION_TOPN distinct structures
         extra_r = []
@@ -1212,6 +1218,29 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
     ice_out = json.loads((root / 'ice_work' / 'ice_out.json').read_text()) if (root / 'ice_work' / 'ice_out.json').is_file() else {{}}
     gl_out = json.loads((root / 'gl_work' / 'gl_out.json').read_text()) if (root / 'gl_work' / 'gl_out.json').is_file() else {{}}
     mn_meta = json.loads((root / 'test_molnet_edges.json').read_text()) if (root / 'test_molnet_edges.json').is_file() else {{}}
+    n1c_p = root / 'n1c_edges.json'
+    if n1c_p.is_file():
+        try:
+            n1c_raw = json.loads(n1c_p.read_text())
+            if isinstance(n1c_raw, dict):
+                for nm_k, nbs in n1c_raw.items():
+                    if not isinstance(nbs, list):
+                        continue
+                    cur_l = list(mn_meta.get(str(nm_k), []))
+                    cur_map = {{str(it[0]): tuple(it) for it in cur_l if isinstance(it, (list, tuple)) and len(it) >= 2}}
+                    for nb_it in nbs:
+                        if isinstance(nb_it, (list, tuple)) and len(nb_it) >= 2:
+                            nb_id = str(nb_it[0])
+                            nb_cos = float(nb_it[1])
+                            nb_cnt = int(nb_it[2]) if len(nb_it) >= 3 else 4
+                            if _bnp.isfinite(nb_cos) and nb_cos >= 0.65:
+                                prev_nb = cur_map.get(nb_id)
+                                if prev_nb is None or nb_cos > float(prev_nb[1]):
+                                    cur_map[nb_id] = (nb_id, nb_cos, nb_cnt)
+                    if cur_map:
+                        mn_meta[str(nm_k)] = sorted(cur_map.values(), key=lambda x: -float(x[1]))[:10]
+        except Exception:
+            pass
 
     vt_map = {{}}
     vt_p = root / 'vt_lists.json'
@@ -1225,8 +1254,11 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                     vm_s = str(vm)
                     vkeys = ventry.get('keys') or ventry.get('smiles') or []
                     s_mat = ventry.get('s')
+                    nb_vec = ventry.get('nb')
                     t_keys = ventry.get('tower_keys')
                     t_fz = ventry.get('tower_fz')
+                    fz_mu = ventry.get('fz_mean')
+                    fz_sd = ventry.get('fz_sd')
                     n_vk = len(vkeys)
                     if n_vk > 0 and isinstance(s_mat, list) and len(s_mat) > 0:
                         try:
@@ -1239,20 +1271,29 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                             elif s_arr.ndim == 1 and len(s_arr) == n_vk:
                                 s_vec = _bnp.nan_to_num(s_arr, nan=0.0)
                             if s_vec is not None:
-                                for vk, vsc in zip(vkeys, s_vec):
+                                nb_arr = None
+                                if isinstance(nb_vec, list) and len(nb_vec) == n_vk:
+                                    nb_arr = _bnp.nan_to_num(_bnp.asarray([float(x) if x is not None else 0.0 for x in nb_vec], dtype=_bnp.float64), nan=0.0)
+                                for idx_v, (vk, vsc) in enumerate(zip(vkeys, s_vec)):
                                     if vk:
-                                        vt_map[(vm_s, str(vk))] = float(vsc)
+                                        val_v = float(vsc) + (0.20 * float(nb_arr[idx_v]) if nb_arr is not None else 0.0)
+                                        vt_map[(vm_s, str(vk))] = val_v
                         except Exception:
                             pass
                     if isinstance(t_fz, list) and len(t_fz) > 0:
                         try:
                             fz_arr = _bnp.asarray([float(x) if x is not None else _bnp.nan for x in t_fz], dtype=_bnp.float64)
+                            use_norm = (fz_mu is not None and fz_sd is not None and _bnp.isfinite(float(fz_mu)) and _bnp.isfinite(float(fz_sd)) and float(fz_sd) > 1e-6)
                             key_src = t_keys if isinstance(t_keys, list) and len(t_keys) == len(t_fz) else (vkeys if len(vkeys) == len(t_fz) else None)
                             if key_src is not None:
                                 for tk_v, fz_v in zip(key_src, fz_arr):
                                     if tk_v and _bnp.isfinite(fz_v):
                                         k_pair = (vm_s, str(tk_v))
-                                        vt_map[k_pair] = vt_map.get(k_pair, 0.0) + 0.5 * float(fz_v)
+                                        fz_scaled = ((float(fz_v) - float(fz_mu)) / float(fz_sd)) if use_norm else (0.5 * float(fz_v))
+                                        if k_pair in vt_map:
+                                            vt_map[k_pair] = 0.65 * vt_map[k_pair] + 0.35 * fz_scaled
+                                        else:
+                                            vt_map[k_pair] = fz_scaled
                         except Exception:
                             pass
         except Exception:
@@ -1578,9 +1619,10 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                 fiora_cfg = v18_cfg.get('fiora_os_v1', {{}})
                 fiora_lock = float(fiora_cfg.get('lib_max_lock', v18_cfg['lever_b_ultrams_uhead']['lib_max_lock']))
                 fiora_budget = float(fiora_cfg.get('budget_s', 600.0))
-                neg_mids, pos_mids, f_cands_map = [], [], {{}}
+                neg_mids, pos_mids, proxy_mids, f_cands_map = [], [], [], {{}}
                 sup_neg = {{'[M-H]-', '[M]-'}}
                 sup_pos = {{'[M+H]+', '[M]+'}}
+                proxy_adds = {{'[M+NH4]+', '[M-H2O+H]+'}}
                 for mid_f, c_list_f in all_rows_cands.items():
                     if len(c_list_f) < 2:
                         continue
@@ -1594,7 +1636,38 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                     elif adds_f & sup_pos:
                         pos_mids.append(mid_f)
                         f_cands_map[mid_f] = c_list_f[:25]
-                ordered_f_cands = {{m_k: f_cands_map[m_k] for m_k in (neg_mids + pos_mids)}}
+                    elif adds_f & proxy_adds:
+                        proxy_mids.append(mid_f)
+                        f_cands_map[mid_f] = c_list_f[:25]
+                te_fiora = te
+                if proxy_mids:
+                    proxy_rows = []
+                    proxy_set = set(proxy_mids)
+                    for r_px in te[te['molecule_id'].isin(proxy_set)].itertuples(index=False):
+                        add_px = okm.normalize_adduct_name(str(getattr(r_px, 'adduct') or '')) or str(getattr(r_px, 'adduct') or '')
+                        if add_px not in proxy_adds:
+                            continue
+                        pmz_px = float(getattr(r_px, 'precursor_mz'))
+                        m_neut = (pmz_px - 18.03382555) if add_px == '[M+NH4]+' else (pmz_px + 18.010565 - 1.00727647)
+                        p_mh = m_neut + 1.00727647
+                        cut_px = p_mh - 1.5
+                        mzs_px = _bnp.asarray(getattr(r_px, 'ms2_mzs'), dtype=_bnp.float64)
+                        its_px = _bnp.asarray(getattr(r_px, 'ms2_normalized_intensities'), dtype=_bnp.float64)
+                        kp_px = (mzs_px > 0.0) & (mzs_px < cut_px) & (its_px > 0.0)
+                        if _bnp.any(kp_px):
+                            row_d = r_px._asdict()
+                            row_d['adduct'] = '[M+H]+'
+                            row_d['precursor_mz'] = float(p_mh)
+                            row_d['ms2_mzs'] = mzs_px[kp_px].tolist()
+                            row_d['ms2_normalized_intensities'] = its_px[kp_px].tolist()
+                            if 'ionization_mode' in row_d:
+                                row_d['ionization_mode'] = 'positive'
+                            proxy_rows.append(row_d)
+                    if proxy_rows:
+                        te_fiora = pd.concat([te, pd.DataFrame(proxy_rows)], ignore_index=True)
+                    else:
+                        proxy_mids = []
+                ordered_f_cands = {{m_k: f_cands_map[m_k] for m_k in (neg_mids + pos_mids + proxy_mids)}}
                 if ordered_f_cands:
                     import sys as _f_sys
                     fi_dir = str(fi_hits[0].parent)
@@ -1604,7 +1677,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                     _f_dev = 'cuda' if torch.cuda.is_available() else 'cpu'
                     _fs.setup(device=_f_dev)
                     fiora_out = _fs.score_candidates(
-                        te,
+                        te_fiora,
                         ordered_f_cands,
                         max_cands=25,
                         log_every=25,
@@ -2143,9 +2216,20 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             if int(_bnp.sum(nstd_mask)) >= 2 and float(_bnp.ptp(nstd_raw_vec[nstd_mask])) > 1e-8
             else _bnp.zeros(n, dtype=_bnp.float64)
         )
-        eng_agree_raw = ev_rr_vec + 0.35 * (
-            0.35 * _bnp.tanh(ice_cos_z) + 0.30 * _bnp.tanh(gl_cos_z) + 0.20 * _bnp.tanh(fiora_cos_z) + 0.15 * _bnp.tanh(analog_lgb_z)
+        _eng_parts = [
+            (0.32, ice_cos_z),
+            (0.28, gl_cos_z),
+            (0.26, fiora_cos_z),
+            (0.14, analog_lgb_z),
+        ]
+        _eng_act = [(w_e, v_e) for w_e, v_e in _eng_parts if float(_bnp.ptp(v_e)) > 1e-8]
+        _eng_wsum = sum(w_e for w_e, _ in _eng_act)
+        _eng_blend = (
+            sum((w_e / _eng_wsum) * _bnp.tanh(v_e) for w_e, v_e in _eng_act)
+            if _eng_wsum > 1e-8
+            else _bnp.zeros(n, dtype=_bnp.float64)
         )
+        eng_agree_raw = ev_rr_vec + 0.35 * _eng_blend
         base_engine_agree_z = (
             _v18_zscore(eng_agree_raw)
             if (ev_has or float(_bnp.ptp(eng_agree_raw)) > 1e-8) and float(_bnp.ptp(eng_agree_raw)) > 1e-8
@@ -2251,13 +2335,33 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         fam_base = _v18_zscore(base_inv) + 0.5 * base_engine_agree_z
         fam_neur = 0.30 * u_z + 0.22 * dreams_z + 0.18 * (0.7 * d7_csi_z + 0.3 * d7_clip_z) + 0.15 * vt_neural_z + 0.15 * neural_cos_fp_z
         mag_z = _v18_zscore(mg_raw) if float(_bnp.max(_bnp.abs(mg_raw))) > 1e-6 else _bnp.zeros(n, dtype=_bnp.float64)
-        if float(_bnp.ptp(fiora_cos_z)) > 1e-6:
+        _has_ice_f = float(_bnp.ptp(ice_cos_z)) > 1e-6
+        _has_gl_f = float(_bnp.ptp(gl_cos_z)) > 1e-6
+        _has_fio_f = float(_bnp.ptp(fiora_cos_z)) > 1e-6
+        if _has_fio_f and not (_has_ice_f or _has_gl_f):
+            # ICE/GL blind (e.g. [M-H]-): give FIORA OS v1.0.0 full forward-simulator weight
+            fam_frag = 0.60 * fiora_cos_z + 0.15 * frag_ev_z + 0.13 * frag_ev_spec_z + 0.12 * mag_z
+        elif _has_fio_f:
             fam_frag = 0.24 * ice_cos_z + 0.24 * gl_cos_z + 0.28 * fiora_cos_z + 0.09 * frag_ev_z + 0.08 * frag_ev_spec_z + 0.07 * mag_z
         else:
             fam_frag = 0.28 * ice_cos_z + 0.28 * gl_cos_z + 0.18 * frag_ev_z + 0.12 * frag_ev_spec_z + 0.14 * mag_z
         fam_spec = 0.30 * _v18_zscore(ana_vec) + 0.18 * ana_n12_cons_z + 0.14 * core_tversky_z + 0.18 * isdb_cos_z + 0.12 * _v18_zscore(mn_vec) + 0.08 * dreams_molnet_z
         fam_phys = 0.35 * _v18_zscore(sub_scores) + 0.22 * _v18_zscore(mce_cons) + 0.18 * cis_z + 0.13 * p2p_nl_z + 0.12 * _v18_zscore(multi_adduct_ppm_gauss)
         family_rank_prod_z = okm.compute_family_rank_product([fam_base, fam_neur, fam_frag, fam_spec, fam_phys])
+
+        same_formula_isomer_z = okm.compute_same_formula_isomer_consensus(
+            cands,
+            [
+                (0.30, fiora_cos_z),
+                (0.22, ice_cos_z),
+                (0.22, gl_cos_z),
+                (0.12, frag_ev_spec_z),
+                (0.06, cis_z),
+                (0.04, p2p_nl_z),
+                (0.04, mag_z),
+            ],
+            mol_cache=mol_cache,
+        )
 
         regime = 'sparse' if len(merged_mz) < 6 else ('rich_neg' if ion_mode_int < 0 else 'rich_pos')
         feat_dict = {{
@@ -2326,6 +2430,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             'core_tversky_z': core_tversky_z,
             'neural_cos_fp_z': neural_cos_fp_z,
             'neg_neural_std_z': neg_neural_std_z,
+            'same_formula_isomer_z': same_formula_isomer_z,
         }}
         combined_deltas = score_v18_frontier_features(feat_dict, regime=regime, weights_cfg=v18_cfg)
         assert _bnp.all(_bnp.isfinite(combined_deltas)), f'Non-finite Lever B delta for {{mol}}'
@@ -2426,6 +2531,16 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
     ana_meta = json.loads((root / 'extlib_1m_analogues.json').read_text()) if (root / 'extlib_1m_analogues.json').is_file() else {{}}
     vt_lists = json.loads((root / 'vt_lists.json').read_text()) if (root / 'vt_lists.json').is_file() else {{}}
     mn_meta = json.loads((root / 'test_molnet_edges.json').read_text()) if (root / 'test_molnet_edges.json').is_file() else {{}}
+    n1c_p_c = root / 'n1c_edges.json'
+    if n1c_p_c.is_file():
+        try:
+            n1c_raw_c = json.loads(n1c_p_c.read_text())
+            if isinstance(n1c_raw_c, dict):
+                for nm_k, nbs in n1c_raw_c.items():
+                    if isinstance(nbs, list):
+                        mn_meta[str(nm_k)] = list(mn_meta.get(str(nm_k), [])) + list(nbs)
+        except Exception:
+            pass
     dreams_mn_meta = json.loads((root / 'v18_dreams_test_nbrs.json').read_text()) if (root / 'v18_dreams_test_nbrs.json').is_file() else {{}}
     analog_top_seeds = {{}}
     ana_audit_p = root / 'analog_audit.csv'
@@ -2596,7 +2711,7 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
             vt_entry = vt_lists.get(mol)
             vt_smis = vt_entry.get('smiles', []) if isinstance(vt_entry, dict) else (vt_entry if isinstance(vt_entry, list) else [])
             ana_top = [analog_top_seeds[mol]] if mol in analog_top_seeds else []
-            seeds_q = list(pre_decoded.get(mol, [])) + ana_top + [str(s) for s in vt_smis[:8] if str(s or '').strip()] + cands[:15]
+            seeds_q = list(pre_decoded.get(mol, [])) + ana_top + [str(s) for s in vt_smis[:16] if str(s or '').strip()] + cands[:15]
             feasible = synthesize_class3_mass_feasible_candidates(
                 precursor_mz=pmz_cal,
                 adduct=rec['add'],
@@ -2711,9 +2826,9 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
     socket.socket.connect = _blocked  # type: ignore[assignment]
     socket.create_connection = _blocked  # type: ignore[assignment]
     try:
-        # Weights sanity (65 features, 0-pop, non-negative ertl_np_z, 0 NaNs)
+        # Weights sanity (66 features, 0-pop, non-negative ertl_np_z, 0 NaNs)
         cfg = load_v18_frontier_weights()
-        assert len(cfg["feature_names"]) == 65
+        assert len(cfg["feature_names"]) == 66
         for new_f in (
             "frag_ev_z",
             "frag_ev_asym",
@@ -2740,13 +2855,14 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
             "core_tversky_z",
             "neural_cos_fp_z",
             "neg_neural_std_z",
+            "same_formula_isomer_z",
         ):
             assert new_f in cfg["feature_names"], f"Missing {new_f} in v18_frontier_weights.json"
         assert cfg["preserve_base_slots"] == [2, 4, 6, 8, 10]
         assert cfg["preserve_base_top_k"] == 25
         np_idx = cfg["feature_names"].index("ertl_np_z")
         for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
-            assert len(cfg[wk]) == 65
+            assert len(cfg[wk]) == 66
             assert float(cfg[wk][np_idx]) >= 0.0
 
         # Verify Cell 40 uses _v18_mount_offline_kit, adduct-diverse 4-spectrum scan, Analog N12 ([:12]), and extlib_exact_meta
@@ -2893,6 +3009,11 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
             stab = compute_rank_stability_features(np.column_stack([np.array([0.9, 0.6, 0.4, 0.1]), z_u, np.array([x["subform_score"] for x in sf]), np.array(fe_b)]))
             fam_rp = compute_family_rank_product([np.array([0.9, 0.6, 0.4, 0.1]), z_u, np.array([x["subform_score"] for x in sf]), np.array(fe_b)])
             assert fam_rp.shape == (4,) and np.all(np.isfinite(fam_rp))
+            sf_iso_z = compute_same_formula_isomer_consensus(
+                ["O=C(OCC)c1ccccc1", "CC(=O)Oc1ccc(C)cc1", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"],
+                [(0.7, np.array([1.5, -1.5, 0.2])), (0.3, np.array([1.0, -1.0, 0.5]))],
+            )
+            assert sf_iso_z[0] > sf_iso_z[1] and abs(float(sf_iso_z[2])) < 1e-9, f"Unique-formula candidate must get 0.0: {sf_iso_z}"
             fdict = {
                 "ultrams_uhead_z": z_u,
                 "ultrams_uhead_raw": raw_u,
@@ -2930,6 +3051,7 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
                 "fiora_raw": np.zeros(4, dtype=np.float64),
                 "p2p_nl_z": np.zeros(4, dtype=np.float64),
                 "p2p_nl_raw": np.zeros(4, dtype=np.float64),
+                "same_formula_isomer_z": np.zeros(4, dtype=np.float64),
             }
             deltas = score_v18_frontier_features(fdict, regime="rich_pos", weights_cfg=cfg)
             assert np.all(np.isfinite(deltas))

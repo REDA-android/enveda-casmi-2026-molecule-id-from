@@ -29,10 +29,15 @@ _SECONDARY_LOSSES: tuple[tuple[tuple[tuple[str, int], ...], float], ...] = (
     ((("F", 1),), 20.006228),           # -HF
     ((("Cl", 1),), 35.976678),          # -HCl
     ((("S", 1), ("O", 3)), 79.956815),  # -SO3 (sulfate / sulfonate)
+    ((("S", 1), ("O", 4)), 97.967379),  # -H2SO4 (sulfate ester elimination)
     ((("P", 1), ("O", 4)), 97.976896),  # -H3PO4 (phosphate)
-    ((("C", 1), ("O", 1)), 15.023475),  # -CH3 (methoxy / N-methyl radical loss)
+    ((("C", 1), ("O", 1)), 15.023475),  # -CH3 (methoxy radical loss)
+    ((("C", 1), ("N", 1)), 15.023475),  # -CH3 (N-methyl radical loss)
     ((("C", 1), ("O", 1)), 32.026215),  # -CH3OH (methyl ester / methoxy loss)
+    ((("C", 2), ("O", 1)), 28.031300),  # -C2H4 (ethyl ester / ether elimination)
     ((("C", 2), ("O", 1)), 42.010565),  # -C2H2O (acetyl ketene loss)
+    ((("C", 6), ("O", 5)), 162.052824), # -C6H10O5 (hexose sugar elimination)
+    ((("C", 6), ("O", 6)), 176.032088), # -C6H8O6 (glucuronide elimination)
 )
 
 
