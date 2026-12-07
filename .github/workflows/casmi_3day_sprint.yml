@@ -2,7 +2,7 @@ name: CASMI 2026 — 3-Day Automated Sprint to 0.54+
 
 on:
   schedule:
-    - cron: '0 8 */3 * *'
+    - cron: '0 */3 * * *'
   workflow_dispatch:
 
 jobs:
