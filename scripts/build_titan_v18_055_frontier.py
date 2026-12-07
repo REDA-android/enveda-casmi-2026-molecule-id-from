@@ -10,9 +10,10 @@ Py3.13 shim, `base_regime_meta.json`, zero popularity leakage) and integrates al
       deduplicated by `tautomer_metric_key` BEFORE Top-25 truncation.
   - Lever B: UltraMS U-head CPU fp32 expert (`develuse/casmi26-ultrams-head-20261206`,
       `uhead.pt`, `tims_w=3.0` / `-1.5 ppm` timsTOF calibration) + `v18_frontier_weights.json`
-      (40 zero-pop features incl. DreaMS v7-E2E, ISDB v5.0, Contrastive Isomer Judge,
-      subformula feasibility/MDR/posterior, multi-CE reproducibility, and Leave-One-Expert-Out
-      rank stability) + `support_gated_rerank`.
+      (48 zero-pop features incl. DreaMS v7-E2E, ISDB v5.0, Contrastive Isomer Judge,
+      <=2-bond cleavage EvidenceRank, M+2 halogen/sulfur isotope match, multi-adduct U-head,
+      ICEBERG/GLACIER/Analog consensus, subformula MDR/posterior, multi-CE reproducibility,
+      and Leave-One-Expert-Out rank stability) + `support_gated_rerank`.
   - Lever C: Targeted Class-3 De Novo (`aideesis/casmi26-dn-model-v1`, `dnv1_best.pt`)
       triggered ONLY when `lib_max < 0.70` AND Rank-1 fails subformula feasibility
       (`unexplained_major > 0.50`); filters generated SMILES for `<= 12 ppm` neutral mass
@@ -41,9 +42,14 @@ if str(REPO) not in sys.path:
 
 from offline_kit.modules import (
     compute_formula_posterior,
+    compute_isotope_m2_match,
     compute_rank_stability_features,
+    deisotope_ms2_peaks,
+    detect_isotope_m2_signature,
     merge_multi_ce_spectra,
     merge_multi_ce_with_repro,
+    score_adduct_chemical_prior,
+    score_bond_cleavage_evidence,
     score_contrastive_isomers,
     score_subformula_feasibility,
     spectral_entropy,
@@ -62,6 +68,7 @@ from offline_kit.modules.denovo_class3 import (
 from offline_kit.modules.ultrams_uhead import (
     UltraMSUHeadScorer,
     load_v18_frontier_weights,
+    score_multi_adduct_ultrams,
     score_v18_frontier_features,
 )
 
@@ -158,6 +165,10 @@ def _extract_verified_0522_base() -> tuple[list[dict[str, Any]], dict[str, Any],
         s40.replace("ok, okm = _v15_mount_offline_kit()", "ok, okm = _v18_mount_offline_kit()")
         .replace("for _, row in grp.head(2).iterrows():", "for _, row in grp.head(4).iterrows():")
         .replace(
+            "n_r1_promo = n_r2_ins = n_already_r1 = 0",
+            "n_r1_promo = n_r2_ins = n_already_r1 = 0\n    exact_r1_meta = {}",
+        )
+        .replace(
             "existing_ik.append(Chem.MolToInchiKey(ms)[:14] if ms is not None else '')",
             "existing_ik.append(okm.tautomer_metric_key(ms) or '' if ms is not None else '')",
         )
@@ -166,16 +177,24 @@ def _extract_verified_0522_base() -> tuple[list[dict[str, Any]], dict[str, Any],
             "r_ik14_true = okm.tautomer_metric_key(m_ref) or Chem.MolToInchiKey(m_ref)[:14]",
         )
         .replace(
+            "n_already_r1 += 1",
+            "n_already_r1 += 1\n            if is_r1_tier:\n                exact_r1_meta[str(mid)] = float(max(0.90, cos_v))",
+        )
+        .replace(
             "new_rows.append(smis_str)",
             "new_rows.append(';'.join(okm.validate_and_dedup_top25(lst, top_n=25, lock_rank1=True)))",
         )
         .replace(
             "reordered = ([r_smi_canon] + filtered)[:25]",
-            "reordered = okm.validate_and_dedup_top25([r_smi_canon] + filtered, top_n=25, lock_rank1=True)",
+            "reordered = okm.validate_and_dedup_top25([r_smi_canon] + filtered, top_n=25, lock_rank1=True)\n            exact_r1_meta[str(mid)] = float(max(0.90, cos_v))",
         )
         .replace(
             "reordered = ([filtered[0], r_smi_canon] + filtered[1:])[:25] if filtered else [r_smi_canon]",
             "reordered = okm.validate_and_dedup_top25(([filtered[0], r_smi_canon] + filtered[1:]) if filtered else [r_smi_canon], top_n=25, lock_rank1=True)",
+        )
+        .replace(
+            "_ex_os.replace(tmp_p, sub_path)",
+            "_ex_os.replace(tmp_p, sub_path)\n    (root / 'extlib_exact_meta.json').write_text(_ex_json.dumps(exact_r1_meta))",
         )
         .replace(
             "[titan-v16 extlib(",
@@ -187,6 +206,7 @@ def _extract_verified_0522_base() -> tuple[list[dict[str, Any]], dict[str, Any],
         and "grp.head(4)" in s40_patched
         and "okm.tautomer_metric_key" in s40_patched
         and "okm.validate_and_dedup_top25" in s40_patched
+        and "extlib_exact_meta.json" in s40_patched
     )
 
     km_v17 = json.loads(V17_META.read_text(encoding="utf-8"))
@@ -485,6 +505,8 @@ def _apply_v18_lever_a_dreams_union():
     sub = pd.read_csv(sub_p, dtype=str, keep_default_na=False)
     meta_p = root / 'base_regime_meta.json'
     lib_meta = json.loads(meta_p.read_text()) if meta_p.is_file() else {{}}
+    exact_p = root / 'extlib_exact_meta.json'
+    extlib_exact_meta = json.loads(exact_p.read_text()) if exact_p.is_file() else {{}}
 
     in_root = Path('/kaggle/input')
     def _find(name, need_dir=None):
@@ -635,12 +657,21 @@ def _apply_v18_lever_a_dreams_union():
     smis = pool_df['smiles'].astype(str).values
     assert len(pool_df) == mv.shape[0] == len(pmass), 'DreaMS 725k pool arity mismatch!'
     lookup = {{}}
+    ik_col = next((c for c in ('inchikey14', 'inchikey', 'ik14') if c in pool_df.columns), None)
+    pool_ik14 = pool_df[ik_col].astype(str).str[:14].values if ik_col else None
+    ik_lookup = {{}}
     pool_tkey_cache = {{}}
     for r_i, s in enumerate(smis):
         if s not in lookup:
             lookup[s] = r_i
+        if pool_ik14 is not None:
+            ik_v = str(pool_ik14[r_i])
+            if len(ik_v) == 14 and ik_v not in ik_lookup:
+                ik_lookup[ik_v] = r_i
     ord_m = _du_np.argsort(pmass)
     ms_m = pmass[ord_m]
+
+    from rdkit import Chem as _du_Chem
 
     def _win(mol):
         best = {{}}
@@ -660,7 +691,8 @@ def _apply_v18_lever_a_dreams_union():
     new_sub = sub.copy()
     for i in range(len(new_sub)):
         mol = str(new_sub.iloc[i]['molecule_id'])
-        if float(lib_meta.get(mol, 0.0)) >= DREAMS_UNION_LIB_LOCK:
+        eff_lib = max(float(lib_meta.get(mol, 0.0)), float(extlib_exact_meta.get(mol, 0.0)))
+        if eff_lib >= DREAMS_UNION_LIB_LOCK:
             n_locked += 1
             continue
         cands = [c.strip() for c in str(new_sub.iloc[i]['smiles']).split(';') if c.strip()]
@@ -669,20 +701,42 @@ def _apply_v18_lever_a_dreams_union():
             continue
         rows_c = [lookup.get(s) for s in cands]
         win = _win(mol)
-        if any(r is None for r in rows_c) and win:
-            win_tkeys = {{}}
-            for r_w in win:
-                tk_w = pool_tkey_cache.get(int(r_w))
-                if tk_w is None:
-                    tk_w = okm.tautomer_metric_key(str(smis[r_w])) or ''
-                    pool_tkey_cache[int(r_w)] = tk_w
-                if tk_w and tk_w not in win_tkeys:
-                    win_tkeys[tk_w] = int(r_w)
+        if any(r is None for r in rows_c) and (win or ik_lookup):
+            # Fast InChIKey14 match first; only fall back to mass-window tautomer_metric_key for unmatched cands
             for k, s_c in enumerate(cands):
-                if rows_c[k] is None:
-                    tk_c = okm.tautomer_metric_key(s_c) or ''
-                    if tk_c and tk_c in win_tkeys:
-                        rows_c[k] = win_tkeys[tk_c]
+                if rows_c[k] is None and ik_lookup:
+                    m_sc = _du_Chem.MolFromSmiles(s_c)
+                    if m_sc is not None:
+                        try:
+                            ik_sc = _du_Chem.MolToInchiKey(m_sc)[:14]
+                            if ik_sc in ik_lookup:
+                                rows_c[k] = ik_lookup[ik_sc]
+                        except Exception:
+                            pass
+            if any(r is None for r in rows_c) and win:
+                cand_masses = []
+                for k, s_c in enumerate(cands):
+                    if rows_c[k] is None:
+                        m_sc = _du_Chem.MolFromSmiles(s_c)
+                        if m_sc is not None:
+                            from rdkit.Chem import Descriptors as _du_Desc
+                            cand_masses.append(float(_du_Desc.ExactMolWt(m_sc)))
+                win_tkeys = {{}}
+                for r_w in win:
+                    m_rw = float(pmass[int(r_w)])
+                    if cand_masses and not any(abs(m_rw - cm) <= 0.02 for cm in cand_masses):
+                        continue
+                    tk_w = pool_tkey_cache.get(int(r_w))
+                    if tk_w is None:
+                        tk_w = okm.tautomer_metric_key(str(smis[r_w])) or ''
+                        pool_tkey_cache[int(r_w)] = tk_w
+                    if tk_w and tk_w not in win_tkeys:
+                        win_tkeys[tk_w] = int(r_w)
+                for k, s_c in enumerate(cands):
+                    if rows_c[k] is None and win_tkeys:
+                        tk_c = okm.tautomer_metric_key(s_c) or ''
+                        if tk_c and tk_c in win_tkeys:
+                            rows_c[k] = win_tkeys[tk_c]
         valid = [k for k, r in enumerate(rows_c) if r is not None]
         if not valid and not win:
             continue
@@ -694,11 +748,26 @@ def _apply_v18_lever_a_dreams_union():
                 if s > cosmap.get(int(r), -9.0):
                     cosmap[int(r)] = float(s)
         chain_cos = [cosmap.get(int(rows_c[k]), -1.0) if rows_c[k] is not None else -1.0 for k in range(len(cands))]
-        extra_r = sorted(win, key=lambda r: -cosmap.get(int(r), -9.0))[:DREAMS_UNION_TOPN]
-        extra_smis = [str(smis[r]) for r in extra_r]
+        # Deduplicate extra pool hits by tautomer_metric_key up to DREAMS_UNION_TOPN distinct structures
+        extra_r = []
+        extra_smis = []
+        seen_extra_tk = set()
+        for r_w in sorted(win, key=lambda r: -cosmap.get(int(r), -9.0))[:120]:
+            s_w = str(smis[r_w])
+            tk_w = pool_tkey_cache.get(int(r_w))
+            if tk_w is None:
+                tk_w = okm.tautomer_metric_key(s_w) or ''
+                pool_tkey_cache[int(r_w)] = tk_w
+            if not tk_w or tk_w in seen_extra_tk:
+                continue
+            seen_extra_tk.add(tk_w)
+            extra_r.append(int(r_w))
+            extra_smis.append(s_w)
+            if len(extra_r) >= DREAMS_UNION_TOPN:
+                break
         out, cos_at = _v18_rrf_union_dedup(cands, chain_cos, extra_smis, okm, top_n=DREAMS_UNION_TOPN)
         for smi_e, r_e in zip(extra_smis, extra_r):
-            tk_e = okm.tautomer_metric_key(smi_e)
+            tk_e = pool_tkey_cache.get(int(r_e)) or okm.tautomer_metric_key(smi_e)
             if tk_e:
                 cos_at[tk_e] = max(cos_at.get(tk_e, -1.0), float(cosmap.get(int(r_e), -1.0)))
         if cos_at:
@@ -1017,6 +1086,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         UltraMSUHeadScorer,
         compute_mol_features,
         load_v18_frontier_weights,
+        score_multi_adduct_ultrams,
         score_v18_frontier_features,
     )
 
@@ -1027,21 +1097,33 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
 
     meta_p = root / 'base_regime_meta.json'
     lib_meta = json.loads(meta_p.read_text()) if meta_p.is_file() else {{}}
+    extlib_exact_meta = json.loads((root / 'extlib_exact_meta.json').read_text()) if (root / 'extlib_exact_meta.json').is_file() else {{}}
     dreams_meta = json.loads((root / 'v18_dreams_scores.json').read_text()) if (root / 'v18_dreams_scores.json').is_file() else {{}}
     ana_meta = json.loads((root / 'extlib_1m_analogues.json').read_text()) if (root / 'extlib_1m_analogues.json').is_file() else {{}}
+    ana_cands_meta = json.loads((root / 'analog_cands.json').read_text()) if (root / 'analog_cands.json').is_file() else {{}}
+    ice_out = json.loads((root / 'ice_work' / 'ice_out.json').read_text()) if (root / 'ice_work' / 'ice_out.json').is_file() else {{}}
+    gl_out = json.loads((root / 'gl_work' / 'gl_out.json').read_text()) if (root / 'gl_work' / 'gl_out.json').is_file() else {{}}
     mn_meta = json.loads((root / 'test_molnet_edges.json').read_text()) if (root / 'test_molnet_edges.json').is_file() else {{}}
 
-    pubchem_audit = {{}}
+    ev_consensus = {{}}
+    ev_p = root / 'frozen_candidate_evidence.parquet'
+    if ev_p.is_file():
+        try:
+            ev_df = pd.read_parquet(str(ev_p), columns=['molecule_id', 'metric_key', 'main_rank', 'engine2_rank'])
+            for em, ek, mr1, mr2 in zip(ev_df['molecule_id'], ev_df['metric_key'], ev_df['main_rank'], ev_df['engine2_rank']):
+                ev_consensus[(str(em), str(ek))] = bool(int(mr1) == 1 and int(mr2) == 1)
+        except Exception:
+            ev_consensus = {{}}
+
+    pubchem_promoted = set()
     audit_p = root / 'pubchem_promotion_audit.csv'
     if audit_p.is_file():
         try:
             adf = pd.read_csv(audit_p)
-            if 'molecule_id' in adf.columns:
-                m_col = next((c for c in ('base_margin', 'margin', 'score_margin') if c in adf.columns), None)
-                if m_col:
-                    for am, mv_a in zip(adf['molecule_id'], adf[m_col]):
-                        if _bnp.isfinite(mv_a):
-                            pubchem_audit[str(am)] = float(mv_a)
+            if 'molecule_id' in adf.columns and 'new_promote' in adf.columns:
+                for am, np_flag in zip(adf['molecule_id'], adf['new_promote']):
+                    if str(np_flag).strip().lower() in ('1', 'true', 'yes'):
+                        pubchem_promoted.add(str(am))
         except Exception:
             pass
 
@@ -1067,12 +1149,24 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         pmz = float(getattr(row, 'precursor_mz'))
         add_raw = str(getattr(row, 'adduct') or '').strip()
         add_canon = okm.normalize_adduct_name(add_raw) or add_raw
-        ion_int = -1 if (add_canon.endswith('-') or '-' in add_canon[-2:]) else 1
+        raw_im = str(getattr(row, 'ionization_mode', '') or '').strip().lower() if hasattr(row, 'ionization_mode') else ''
+        if add_canon.endswith('-') or '-' in add_canon[-2:]:
+            ion_int = -1
+        elif add_canon.endswith('+') or '+' in add_canon[-2:]:
+            ion_int = 1
+        elif 'neg' in raw_im or raw_im in ('-1', '-'):
+            ion_int = -1
+        else:
+            ion_int = 1
         mzs = _bnp.asarray(getattr(row, 'ms2_mzs'), dtype=_bnp.float64)
         its = _bnp.asarray(getattr(row, 'ms2_normalized_intensities'), dtype=_bnp.float64)
         inst = str(getattr(row, 'instrument_type', 'timsTOF')) if hasattr(row, 'instrument_type') else 'timsTOF'
         if len(mzs) == 0 or len(its) == 0:
             continue
+        bpi = float(getattr(row, 'base_peak_intensity', 1e4)) if hasattr(row, 'base_peak_intensity') else 1e4
+        if not _bnp.isfinite(bpi) or bpi <= 0.0:
+            bpi = 1e4
+        spec_w = float(min(2.5, max(0.3, _bnp.log10(max(10.0, bpi)) / 4.0)))
         gmap = q_adduct_groups.setdefault(mid, {{}})
         gkey = (ion_int, add_canon)
         g = gmap.setdefault(
@@ -1082,29 +1176,42 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                 'add': add_canon or add_raw,
                 'ion_mode': ion_int,
                 'specs': [],
+                'weights': [],
                 'is_tims': ('tims' in inst.lower() or 'bruker' in inst.lower()),
                 'quality': 0.0,
             }},
         )
         g['pmz_list'].append(pmz)
         g['specs'].append((mzs, its))
-        g['quality'] += float(min(len(mzs), 48)) + 0.1 * float(_bnp.sum(_bnp.clip(its, 0.0, None)))
+        g['weights'].append(spec_w)
+        g['quality'] += spec_w * (float(min(len(mzs), 48)) + 0.1 * float(_bnp.sum(_bnp.clip(its, 0.0, None))))
 
+    q_adduct_list = {{}}
     q_primary = {{}}
+    q_observed_adducts = {{}}
     for mid, gmap in q_adduct_groups.items():
-        best_k = max(
+        ordered_keys = sorted(
             gmap.keys(),
             key=lambda k: (1 if k[1] in ('[M+H]+', '[M-H]-') and len(gmap[k]['specs']) >= 1 else 0, gmap[k]['quality']),
+            reverse=True,
         )
-        rec = dict(gmap[best_k])
-        rec['pmz'] = float(_bnp.median(_bnp.asarray(rec['pmz_list'], dtype=_bnp.float64)))
-        q_primary[mid] = rec
+        grp_recs = []
+        for gk in ordered_keys[:3]:
+            rec_g = dict(gmap[gk])
+            rec_g['pmz'] = float(_bnp.median(_bnp.asarray(rec_g['pmz_list'], dtype=_bnp.float64)))
+            grp_recs.append(rec_g)
+        q_adduct_list[mid] = grp_recs
+        q_primary[mid] = grp_recs[0]
+        q_observed_adducts[mid] = [g['add'] for g in grp_recs]
 
     top_preds_by_mid = {{
         str(mid): [s.strip() for s in str(smis).split(';') if s.strip()][:3]
         for mid, smis in zip(sub['molecule_id'], sub['smiles'])
     }}
-    conf_by_mid = {{str(mid): max(0.0, float(lib_meta.get(str(mid), 0.0))) for mid in top_preds_by_mid}}
+    conf_by_mid = {{
+        str(mid): max(0.0, float(lib_meta.get(str(mid), 0.0)), float(extlib_exact_meta.get(str(mid), 0.0)))
+        for mid in top_preds_by_mid
+    }}
 
     # Cache parsed RDKit mols & InChIKey14 across low-lib queries
     all_rows_cands = {{}}
@@ -1116,7 +1223,8 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         raw_cands = [c.strip() for c in str(sub.iloc[i]['smiles']).split(';') if c.strip()]
         cands = okm.validate_and_dedup_top25(raw_cands, top_n=25, lock_rank1=True)
         all_rows_cands[mid] = cands
-        is_low = float(lib_meta.get(mid, 0.0)) < float(v18_cfg['lever_b_ultrams_uhead']['lib_max_lock'])
+        eff_lib = max(float(lib_meta.get(mid, 0.0)), float(extlib_exact_meta.get(mid, 0.0)))
+        is_low = eff_lib < float(v18_cfg['lever_b_ultrams_uhead']['lib_max_lock'])
         for sm in cands:
             if is_low:
                 uniq_low_smis.add(sm)
@@ -1205,10 +1313,42 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
 
     magma_eng = None
     magma_cache = {{}}
+    frag_cache = {{}}
     try:
         magma_eng = okm.init_magma_engine(search_roots=(str(in_root), '/kaggle/input', '/tmp/casmi_tools'))
     except Exception:
         magma_eng = None
+
+    def _v18_lookup_mol_scores(mol_id_s, raw_dict, cand_list):
+        m_raw = raw_dict.get(mol_id_s)
+        n_c = len(cand_list)
+        if not isinstance(m_raw, dict) or not m_raw or n_c == 0:
+            return _bnp.zeros(n_c, dtype=_bnp.float64)
+        tk_lut = {{}}
+        for ks, vs in m_raw.items():
+            if vs is None:
+                continue
+            try:
+                fv = float(vs)
+            except Exception:
+                continue
+            if not _bnp.isfinite(fv):
+                continue
+            tk_lut[ks] = fv
+            tks = okm.tautomer_metric_key(ks)
+            if tks and tks not in tk_lut:
+                tk_lut[tks] = fv
+        arr = _bnp.zeros(n_c, dtype=_bnp.float64)
+        msk = _bnp.zeros(n_c, dtype=bool)
+        for idx_c, sc in enumerate(cand_list):
+            tks = okm.tautomer_metric_key(sc) or sc
+            v_hit = tk_lut.get(sc, tk_lut.get(tks))
+            if v_hit is not None:
+                arr[idx_c] = float(v_hit)
+                msk[idx_c] = True
+        if int(_bnp.sum(msk)) >= 2 and float(_bnp.ptp(arr[msk])) > 1e-8:
+            return okm.compute_intra_query_features(arr, msk)['z']
+        return _bnp.zeros(n_c, dtype=_bnp.float64)
 
     subform_gate = {{}}
     n_locked = n_scored = n_changed = n_r1_unlocked = 0
@@ -1232,15 +1372,23 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         adduct_str = str(rec['add']).strip()
         ion_mode_int = int(rec['ion_mode'])
         ion_mode_str = 'neg' if ion_mode_int < 0 else 'pos'
+        ppm_drift = -1.5 if rec['is_tims'] else 0.0
+        pmz_cal = pmz * (1.0 + ppm_drift * 1e-6)
         merged_mz, merged_it, merged_repro = okm.merge_multi_ce_with_repro(
-            rec['specs'], precursor_mz=pmz, max_peaks=48, timstof_ppm_corr=-1.5
+            rec['specs'],
+            precursor_mz=pmz,
+            max_peaks=48,
+            timstof_ppm_corr=ppm_drift,
+            deisotope=True,
+            quality_weights=rec.get('weights'),
         )
-        lib_max = float(lib_meta.get(mol, 0.0))
+        m2_strength = max((okm.detect_isotope_m2_signature(rm_s, ri_s) for rm_s, ri_s in rec['specs'][:4]), default=0.0)
+        lib_max = max(float(lib_meta.get(mol, 0.0)), float(extlib_exact_meta.get(mol, 0.0)))
 
         sf_list = [
             okm.score_subformula_feasibility(
                 mol_cache.get(s) or s,
-                precursor_mz=pmz,
+                precursor_mz=pmz_cal,
                 ms2_mzs=merged_mz,
                 ms2_intens=merged_it,
                 ion_mode=ion_mode_int,
@@ -1259,12 +1407,52 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             continue
 
         n = len(cands)
-        # 1. UltraMS U-head orthogonal CPU fp32 score
-        u_raw, u_z = u_scorer.score_candidates(
-            cands, precursor_mz=pmz, ms2_mzs=merged_mz, ms2_intens=merged_it, ion_mode=ion_mode_int, is_timstof=bool(rec['is_tims'])
-        )
+        # 1. Multi-adduct UltraMS U-head orthogonal CPU fp32 score (timstof_ppm_corr=0.0 since merged_mz is calibrated)
+        adduct_specs_u = [(pmz_cal, merged_mz, merged_it, ion_mode_int, bool(rec['is_tims']), float(rec['quality']))]
+        grp_list = q_adduct_list.get(mol, [])
+        sec_sf_scores = None
+        for g_idx, g_sec in enumerate(grp_list[1:3], start=1):
+            pmz_s = float(g_sec['pmz'])
+            drift_s = -1.5 if g_sec['is_tims'] else 0.0
+            smz_s, sit_s, srepro_s = okm.merge_multi_ce_with_repro(
+                g_sec['specs'],
+                precursor_mz=pmz_s,
+                max_peaks=48,
+                timstof_ppm_corr=drift_s,
+                deisotope=True,
+                quality_weights=g_sec.get('weights'),
+            )
+            if len(smz_s) > 0:
+                pmz_s_cal = pmz_s * (1.0 + drift_s * 1e-6)
+                adduct_specs_u.append((pmz_s_cal, smz_s, sit_s, int(g_sec['ion_mode']), bool(g_sec['is_tims']), float(g_sec['quality'])))
+                if g_idx == 1 and len(smz_s) >= 3:
+                    sec_sf_scores = _bnp.asarray(
+                        [
+                            okm.score_subformula_feasibility(
+                                mol_cache.get(s) or s,
+                                precursor_mz=pmz_s_cal,
+                                ms2_mzs=smz_s,
+                                ms2_intens=sit_s,
+                                ion_mode=int(g_sec['ion_mode']),
+                                tol_ppm=12.0,
+                                adduct=str(g_sec['add']).strip(),
+                                repro_counts=srepro_s,
+                            )['subform_score']
+                            for s in cands
+                        ],
+                        dtype=_bnp.float64,
+                    )
 
-        # 2. Subformula feasibility + MDR cascade + formula posterior + Intrinsic + NL
+        u_raw, u_z, multi_add_u_z = score_multi_adduct_ultrams(u_scorer, cands, adduct_specs_u, timstof_ppm_corr=0.0)
+        if len(adduct_specs_u) >= 2:
+            if sec_sf_scores is not None and float(_bnp.ptp(sec_sf_scores)) > 1e-8:
+                multi_adduct_z = _v18_zscore(0.65 * multi_add_u_z + 0.35 * _v18_zscore(sec_sf_scores))
+            else:
+                multi_adduct_z = multi_add_u_z
+        else:
+            multi_adduct_z = _bnp.zeros(n, dtype=_bnp.float64)
+
+        # 2. Subformula feasibility + MDR cascade + formula posterior + Intrinsic + NL + Adduct Prior + Isotope M+2
         sub_scores = _bnp.asarray([x['subform_score'] for x in sf_list], dtype=_bnp.float64)
         neg_unexp = _bnp.asarray([-x['unexplained_major'] for x in sf_list], dtype=_bnp.float64)
         sub_rel_cov = _bnp.asarray([x['subform_rel_cov'] for x in sf_list], dtype=_bnp.float64)
@@ -1278,12 +1466,15 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             adduct=adduct_str,
             subform_scores=sub_scores,
             expert_priors=u_z,
+            timstof_ppm_corr=ppm_drift,
         )
 
         ertl_np = _bnp.zeros(n, dtype=_bnp.float64)
         neg_sa = _bnp.zeros(n, dtype=_bnp.float64)
         esi_pol = _bnp.zeros(n, dtype=_bnp.float64)
         nl_comb = _bnp.zeros(n, dtype=_bnp.float64)
+        add_chem = _bnp.zeros(n, dtype=_bnp.float64)
+        obs_adds = q_observed_adducts.get(mol, [adduct_str])
         for k, smi in enumerate(cands):
             m_obj = mol_cache.get(smi)
             if m_obj is not None:
@@ -1292,9 +1483,40 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                 neg_sa[k] = -float(sa_v)
                 esi_pol[k] = float(okm.ionizable_polarity_score(m_obj, ion_mode_str))
             try:
-                nl_comb[k] = float(okm.score_neutral_loss_specificity(m_obj or smi, pmz, merged_mz, merged_it).get('nl_combined', 0.0))
+                add_chem[k] = float(okm.score_adduct_chemical_prior(m_obj or smi, obs_adds))
             except Exception:
                 pass
+            try:
+                nl_comb[k] = float(
+                    okm.score_neutral_loss_specificity(
+                        m_obj or smi, pmz_cal, merged_mz, merged_it, timstof_ppm_corr=0.0
+                    ).get('nl_combined', 0.0)
+                )
+            except Exception:
+                pass
+        iso_m2 = okm.compute_isotope_m2_match(cands, m2_strength)
+
+        # 2b. Topological <=2-bond Cleavage EvidenceRank + Ring RDA
+        frag_ev_asym = _bnp.zeros(n, dtype=_bnp.float64)
+        for k, smi in enumerate(cands):
+            try:
+                m_obj_f = mol_cache.get(smi) or smi
+                ck_f = okm.tautomer_metric_key(m_obj_f) or smi
+                fe_res = okm.score_bond_cleavage_evidence(
+                    m_obj_f,
+                    precursor_mz=pmz_cal,
+                    ms2_mzs=merged_mz,
+                    ms2_intens=merged_it,
+                    ion_mode=ion_mode_int,
+                    adduct=adduct_str,
+                    tol_ppm=12.0,
+                    frag_cache=frag_cache,
+                    cache_key=ck_f,
+                )
+                frag_ev_asym[k] = float(fe_res.get('frag_ev_asym', 0.0))
+            except Exception:
+                pass
+        frag_ev_z = _v18_zscore(frag_ev_asym) if float(_bnp.ptp(frag_ev_asym)) > 1e-8 else _bnp.zeros(n, dtype=_bnp.float64)
 
         # 3. Lever A DreaMS-725k alignment lookup
         d_map = dreams_meta.get(mol, {{}})
@@ -1339,10 +1561,12 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                 isdb_ent[k] = best_e
         isdb_cos_z = _v18_zscore(isdb_cos) if float(_bnp.max(isdb_cos)) > 1e-8 else _bnp.zeros(n, dtype=_bnp.float64)
 
-        # 6. Contrastive Isomer Judge (diagnostics: neutral losses + low-m/z product ions)
+        # 6. Contrastive Isomer Judge (diagnostics: neutral losses + low-m/z product ions, zero double-shift)
         try:
             cis_raw = _bnp.asarray(
-                okm.score_contrastive_isomers(cands, pmz, merged_mz, merged_it, top_n=min(12, n), mol_cache=mol_cache),
+                okm.score_contrastive_isomers(
+                    cands, pmz_cal, merged_mz, merged_it, top_n=min(12, n), timstof_ppm_corr=0.0, mol_cache=mol_cache
+                ),
                 dtype=_bnp.float64,
             )
         except Exception:
@@ -1359,7 +1583,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         bio_hit = _bnp.zeros(n, dtype=_bnp.float64)
         if a_items and len(merged_mz) >= 6:
             try:
-                q_nm = okm.neutral_mass_from_adduct(pmz, adduct_str)
+                q_nm = okm.neutral_mass_from_adduct(pmz, adduct_str, timstof_ppm_corr=ppm_drift)
                 bio_out = okm.score_candidates_by_biochem_derivatives(
                     cands,
                     a_items,
@@ -1382,6 +1606,32 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                 )
             except Exception:
                 mn_vec = _bnp.zeros(n, dtype=_bnp.float64)
+
+        # 7b. Same-run ICEBERG, GLACIER, and Analog LGB consensus (zero extra datasets)
+        ice_cos_z = _v18_lookup_mol_scores(mol, ice_out, cands)
+        gl_cos_z = _v18_lookup_mol_scores(mol, gl_out, cands)
+        algb_raw = _bnp.zeros(n, dtype=_bnp.float64)
+        algb_mask = _bnp.zeros(n, dtype=bool)
+        ac_entry = ana_cands_meta.get(mol)
+        if isinstance(ac_entry, dict) and isinstance(ac_entry.get('cands'), dict):
+            ac_map = ac_entry['cands']
+            for idx_c, sc in enumerate(cands):
+                ik_s = ik14_cache.get(sc, '')
+                tk_s = okm.tautomer_metric_key(sc) or ''
+                v_a = ac_map.get(ik_s, ac_map.get(tk_s))
+                if v_a is not None:
+                    try:
+                        fv_a = float(v_a)
+                        if _bnp.isfinite(fv_a):
+                            algb_raw[idx_c] = fv_a
+                            algb_mask[idx_c] = True
+                    except Exception:
+                        pass
+        analog_lgb_z = (
+            okm.compute_intra_query_features(algb_raw, algb_mask)['z']
+            if int(_bnp.sum(algb_mask)) >= 2 and float(_bnp.ptp(algb_raw[algb_mask])) > 1e-8
+            else _bnp.zeros(n, dtype=_bnp.float64)
+        )
 
         # 8. Real multi-CE spectral entropy consistency + ISDB entropy
         ent_sim = _bnp.zeros(n, dtype=_bnp.float64)
@@ -1407,7 +1657,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
                         ion_mode_int,
                         merged_mz,
                         merged_it,
-                        pmz,
+                        pmz_cal,
                         frag_cache=magma_cache,
                         cache_key=okm.tautomer_metric_key(m_rd) or smi,
                     )
@@ -1426,8 +1676,10 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         except Exception:
             tan_z = _bnp.zeros(n, dtype=_bnp.float64)
 
-        # 11. Leave-One-Expert-Out rank stability across active experts
+        # 11. Leave-One-Expert-Out rank stability across active orthogonal experts
         expert_cols = [base_inv, u_z, sub_scores, dreams_z]
+        if float(_bnp.ptp(frag_ev_z)) > 1e-6:
+            expert_cols.append(frag_ev_z)
         if float(_bnp.ptp(d7_csi_z + d7_clip_z)) > 1e-6:
             expert_cols.append(0.7 * d7_csi_z + 0.3 * d7_clip_z)
         if float(_bnp.max(isdb_cos)) > 1e-6:
@@ -1438,6 +1690,14 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             expert_cols.append(_v18_zscore(mg_raw))
         if float(_bnp.ptp(cis_raw)) > 1e-6:
             expert_cols.append(_bnp.clip(cis_raw, -3.0, 3.0))
+        if float(_bnp.ptp(ice_cos_z)) > 1e-6:
+            expert_cols.append(ice_cos_z)
+        if float(_bnp.ptp(gl_cos_z)) > 1e-6:
+            expert_cols.append(gl_cos_z)
+        if float(_bnp.ptp(analog_lgb_z)) > 1e-6:
+            expert_cols.append(analog_lgb_z)
+        if float(_bnp.ptp(multi_adduct_z)) > 1e-6:
+            expert_cols.append(multi_adduct_z)
         stab = okm.compute_rank_stability_features(_bnp.column_stack(expert_cols))
 
         regime = 'sparse' if len(merged_mz) < 6 else ('rich_neg' if ion_mode_int < 0 else 'rich_pos')
@@ -1482,17 +1742,31 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
             'subform_mdr_score': _bnp.nan_to_num(sub_mdr, nan=0.0),
             'multi_ce_repro_cov': _bnp.nan_to_num(repro_cov, nan=0.0),
             'stab_loeo_min_mrr': stab['stab_loeo_min_mrr'],
+            'frag_ev_z': frag_ev_z,
+            'frag_ev_asym': _bnp.nan_to_num(frag_ev_asym, nan=0.0),
+            'ice_cos_z': ice_cos_z,
+            'gl_cos_z': gl_cos_z,
+            'analog_lgb_z': analog_lgb_z,
+            'multi_adduct_z': multi_adduct_z,
+            'adduct_chem_prior': _bnp.nan_to_num(add_chem, nan=0.0),
+            'isotope_m2_match': _bnp.nan_to_num(iso_m2, nan=0.0),
         }}
         combined_deltas = score_v18_frontier_features(feat_dict, regime=regime, weights_cfg=v18_cfg)
         assert _bnp.all(_bnp.isfinite(combined_deltas)), f'Non-finite Lever B delta for {{mol}}'
 
-        if mol in pubchem_audit:
-            base_margin = float(pubchem_audit[mol])
+        r1_tk_pre = okm.tautomer_metric_key(cands[0]) or cands[0]
+        has_ev_con = bool(
+            ev_consensus.get((mol, r1_tk_pre), False) or ev_consensus.get((mol, ik14_cache.get(cands[0], '')), False)
+        )
+        is_pc_prom = mol in pubchem_promoted
+        r1_mrr = float(stab['stab_mrr'][0])
+        tail_mrr = float(_bnp.max(stab['stab_mrr'][1:])) if n >= 2 else 0.0
+        if (not is_pc_prom) and has_ev_con and (r1_unexp <= 0.35):
+            base_margin = 1.35
+        elif (not is_pc_prom) and (r1_mrr > tail_mrr + 0.12) and (r1_unexp <= 0.35):
+            base_margin = 1.25
         else:
-            r1_mrr = float(stab['stab_mrr'][0])
-            tail_mrr = float(_bnp.max(stab['stab_mrr'][1:])) if n >= 2 else 0.0
-            strong_r1_consensus = (r1_mrr > tail_mrr + 0.12) and (r1_unexp <= 0.35)
-            base_margin = 1.35 if strong_r1_consensus else (float(base_inv[0] - base_inv[1]) if n >= 2 else 1.0)
+            base_margin = float(base_inv[0] - base_inv[1]) if n >= 2 else 1.0
 
         reranked = okm.support_gated_rerank(
             cands,
@@ -1513,7 +1787,7 @@ def _apply_v18_lever_b_ultrams_and_frontier_fusion(input_root='/kaggle/input', r
         n_scored += 1
         if reranked != cands:
             n_changed += 1
-            if new_r1_tk != (okm.tautomer_metric_key(cands[0]) or cands[0]):
+            if new_r1_tk != r1_tk_pre:
                 n_r1_unlocked += 1
         new_sub.at[i, 'smiles'] = ';'.join(reranked)
 
@@ -1570,8 +1844,10 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
 
     meta_p = root / 'base_regime_meta.json'
     lib_meta = json.loads(meta_p.read_text()) if meta_p.is_file() else {{}}
+    extlib_exact_meta = json.loads((root / 'extlib_exact_meta.json').read_text()) if (root / 'extlib_exact_meta.json').is_file() else {{}}
     gate_meta = json.loads((root / 'v18_subform_gate.json').read_text()) if (root / 'v18_subform_gate.json').is_file() else {{}}
     ana_meta = json.loads((root / 'extlib_1m_analogues.json').read_text()) if (root / 'extlib_1m_analogues.json').is_file() else {{}}
+    vt_lists = json.loads((root / 'vt_lists.json').read_text()) if (root / 'vt_lists.json').is_file() else {{}}
 
     dn_hits = sorted(
         [p for p in in_root.rglob('dnv1_best*.pt') if p.name == 'dnv1_best.pt' or 'dn-model' in str(p).lower()],
@@ -1601,12 +1877,24 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
         mid = str(getattr(row, 'molecule_id'))
         add_raw = str(getattr(row, 'adduct') or '').strip()
         add_canon = okm.normalize_adduct_name(add_raw) or add_raw
-        ion_int = -1 if (add_canon.endswith('-') or '-' in add_canon[-2:]) else 1
+        raw_im = str(getattr(row, 'ionization_mode', '') or '').strip().lower() if hasattr(row, 'ionization_mode') else ''
+        if add_canon.endswith('-') or '-' in add_canon[-2:]:
+            ion_int = -1
+        elif add_canon.endswith('+') or '+' in add_canon[-2:]:
+            ion_int = 1
+        elif 'neg' in raw_im or raw_im in ('-1', '-'):
+            ion_int = -1
+        else:
+            ion_int = 1
         mzs = _cnp.asarray(getattr(row, 'ms2_mzs'), dtype=_cnp.float64)
         its = _cnp.asarray(getattr(row, 'ms2_normalized_intensities'), dtype=_cnp.float64)
         inst = str(getattr(row, 'instrument_type', 'timsTOF')) if hasattr(row, 'instrument_type') else 'timsTOF'
         if len(mzs) == 0 or len(its) == 0:
             continue
+        bpi = float(getattr(row, 'base_peak_intensity', 1e4)) if hasattr(row, 'base_peak_intensity') else 1e4
+        if not _cnp.isfinite(bpi) or bpi <= 0.0:
+            bpi = 1e4
+        spec_w = float(min(2.5, max(0.3, _cnp.log10(max(10.0, bpi)) / 4.0)))
         gmap = q_adduct_groups.setdefault(mid, {{}})
         gkey = (ion_int, add_canon)
         g = gmap.setdefault(
@@ -1616,13 +1904,15 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
                 'add': add_canon or add_raw,
                 'ion_mode': ion_int,
                 'specs': [],
+                'weights': [],
                 'is_tims': ('tims' in inst.lower() or 'bruker' in inst.lower()),
                 'quality': 0.0,
             }},
         )
         g['pmz_list'].append(float(getattr(row, 'precursor_mz')))
         g['specs'].append((mzs, its))
-        g['quality'] += float(min(len(mzs), 48)) + 0.1 * float(_cnp.sum(_cnp.clip(its, 0.0, None)))
+        g['weights'].append(spec_w)
+        g['quality'] += spec_w * (float(min(len(mzs), 48)) + 0.1 * float(_cnp.sum(_cnp.clip(its, 0.0, None))))
 
     q_specs = {{}}
     for mid, gmap in q_adduct_groups.items():
@@ -1681,7 +1971,7 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
             top_n=25,
             lock_rank1=True,
         )
-        lib_max = float(lib_meta.get(mol, 0.0))
+        lib_max = max(float(lib_meta.get(mol, 0.0)), float(extlib_exact_meta.get(mol, 0.0)))
         r1_unexp = float(gate_meta.get(mol, 0.0))
         rec = q_specs.get(mol)
         if rec is not None and rec['specs'] and should_trigger_denovo(
@@ -1689,16 +1979,27 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
         ):
             n_triggered += 1
             ion_int = int(rec['ion_mode'])
-            m_mz, m_it = okm.merge_multi_ce_spectra(rec['specs'], precursor_mz=rec['pmz'], max_peaks=48)
+            ppm_drift = -1.5 if rec['is_tims'] else 0.0
+            pmz_cal = float(rec['pmz']) * (1.0 + ppm_drift * 1e-6)
+            m_mz, m_it, _ = okm.merge_multi_ce_with_repro(
+                rec['specs'],
+                precursor_mz=rec['pmz'],
+                max_peaks=48,
+                timstof_ppm_corr=ppm_drift,
+                deisotope=True,
+                quality_weights=rec.get('weights'),
+            )
             ana_smis = []
             for a_item in ana_meta.get(mol, []):
                 if isinstance(a_item, (list, tuple)) and len(a_item) >= 3:
                     ana_smis.append(str(a_item[2]))
                 elif isinstance(a_item, dict) and 'smiles' in a_item:
                     ana_smis.append(str(a_item['smiles']))
-            seeds_q = list(pre_decoded.get(mol, [])) + cands[:3]
+            vt_entry = vt_lists.get(mol)
+            vt_smis = vt_entry.get('smiles', []) if isinstance(vt_entry, dict) else (vt_entry if isinstance(vt_entry, list) else [])
+            seeds_q = list(pre_decoded.get(mol, [])) + cands[:3] + [str(s) for s in vt_smis[:8] if str(s or '').strip()]
             feasible = synthesize_class3_mass_feasible_candidates(
-                precursor_mz=rec['pmz'],
+                precursor_mz=pmz_cal,
                 adduct=rec['add'],
                 ms2_mzs=m_mz,
                 ms2_intens=m_it,
@@ -1708,19 +2009,21 @@ def _apply_v18_lever_c_denovo_and_finalize(input_root='/kaggle/input', root_dir=
                 generator=dn_gen,
                 ion_mode=ion_int,
                 ppm_tol=float(lc_cfg['mass_ppm_tol']),
+                timstof_ppm_corr=0.0,
                 max_candidates=16,
             )
             if feasible and u_scorer is not None and u_scorer.is_ready and len(feasible) >= 2:
                 _, u_z_c = u_scorer.score_candidates(
                     [x['smiles'] for x in feasible],
-                    precursor_mz=rec['pmz'],
+                    precursor_mz=pmz_cal,
                     ms2_mzs=m_mz,
                     ms2_intens=m_it,
                     ion_mode=ion_int,
                     is_timstof=bool(rec['is_tims']),
+                    timstof_ppm_corr=0.0,
                 )
                 for row_f, uz_v in zip(feasible, u_z_c):
-                    row_f['_comb'] = float(row_f['subform_score']) + 0.15 * float(uz_v)
+                    row_f['_comb'] = 0.75 * float(row_f['subform_score']) + 0.35 * float(row_f.get('frag_ev_asym', 0.0)) + 0.15 * float(uz_v)
                 feasible.sort(key=lambda r: (-r['_comb'], r['ppm_error']))
             gen_smiles = [x['smiles'] for x in feasible]
             merged = inject_denovo_rank3_tail(
@@ -1790,18 +2093,30 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
     socket.socket.connect = _blocked  # type: ignore[assignment]
     socket.create_connection = _blocked  # type: ignore[assignment]
     try:
-        # Weights sanity (40 features, 0-pop, non-negative ertl_np_z, 0 NaNs)
+        # Weights sanity (48 features, 0-pop, non-negative ertl_np_z, 0 NaNs)
         cfg = load_v18_frontier_weights()
-        assert len(cfg["feature_names"]) == 40
+        assert len(cfg["feature_names"]) == 48
+        for new_f in (
+            "frag_ev_z",
+            "frag_ev_asym",
+            "ice_cos_z",
+            "gl_cos_z",
+            "analog_lgb_z",
+            "multi_adduct_z",
+            "adduct_chem_prior",
+            "isotope_m2_match",
+        ):
+            assert new_f in cfg["feature_names"], f"Missing {new_f} in v18_frontier_weights.json"
         assert cfg["preserve_base_slots"] == [2, 4, 6, 8, 10]
         assert cfg["preserve_base_top_k"] == 25
         np_idx = cfg["feature_names"].index("ertl_np_z")
         for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
+            assert len(cfg[wk]) == 48
             assert float(cfg[wk][np_idx]) >= 0.0
 
-        # Verify Cell 40 uses _v18_mount_offline_kit and 4-spectrum scan
+        # Verify Cell 40 uses _v18_mount_offline_kit, 4-spectrum scan, and extlib_exact_meta
         c40_src = "".join(nb["cells"][-4].get("source", []))
-        assert "_v18_mount_offline_kit()" in c40_src and "grp.head(4)" in c40_src
+        assert "_v18_mount_offline_kit()" in c40_src and "grp.head(4)" in c40_src and "extlib_exact_meta.json" in c40_src
 
         # Synthetic offline test of Lever A (RRF union + tautomer dedup + lib_max>=0.90 lock)
         class _DummyOKM:
@@ -1822,7 +2137,33 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
         assert len(tkeys_a) == len(set(tkeys_a)) and len(dedup_res) <= 25
         assert "Cn1cnc2c1c(=O)n(C)c(=O)n2C" in dedup_res
 
-        # Synthetic offline test of Lever B (UltraMS CPU fp32 checkpoint + tims_w=3.0 + stability + support_gated_rerank)
+        # Synthetic offline test of EvidenceRank isomer separation, deisotoping, M+2 halogen detection, & adduct prior
+        fe_eb = score_bond_cleavage_evidence(
+            "O=C(OCC)c1ccccc1",
+            precursor_mz=151.0754,
+            ms2_mzs=np.array([105.0335, 123.0441]),
+            ms2_intens=np.array([1.0, 0.4]),
+            ion_mode=1,
+            adduct="[M+H]+",
+        )
+        fe_pt = score_bond_cleavage_evidence(
+            "CC(=O)Oc1ccc(C)cc1",
+            precursor_mz=151.0754,
+            ms2_mzs=np.array([105.0335, 123.0441]),
+            ms2_intens=np.array([1.0, 0.4]),
+            ion_mode=1,
+            adduct="[M+H]+",
+        )
+        assert fe_eb["frag_ev_asym"] > fe_pt["frag_ev_asym"], "EvidenceRank must separate ethyl benzoate vs p-tolyl acetate!"
+        dm_z, dm_i = deisotope_ms2_peaks(np.array([138.066, 139.069, 152.057]), np.array([1.0, 0.08, 0.5]))
+        assert len(dm_z) == 2 and np.allclose(dm_z, [138.066, 152.057], atol=1e-4)
+        m2_cl = detect_isotope_m2_signature(np.array([138.9945, 140.9916]), np.array([1.0, 0.32]))
+        assert m2_cl > 0.50
+        m2_vec = compute_isotope_m2_match(["O=C(O)c1ccc(Cl)cc1", "O=C(O)c1ccccc1"], m2_cl)
+        assert m2_vec[0] > m2_vec[1]
+        assert score_adduct_chemical_prior("O=C(OCC)c1ccccc1", ["[M+NH4]+"]) > 0.0
+
+        # Synthetic offline test of Lever B (UltraMS CPU fp32 checkpoint + tims_w=3.0 + multi-adduct + stability + support_gated_rerank)
         import torch
         import torch.nn as nn
 
@@ -1841,30 +2182,41 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
             cands_b = ["Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CC(=O)Nc1ccc(O)cc1", "CC(=O)Oc1ccccc1C(=O)O", "c1ccccc1"]
             mzs = np.array([110.071, 138.066, 152.057, 195.088], dtype=np.float64)
             its = np.array([0.4, 0.9, 0.5, 1.0], dtype=np.float64)
-            raw_u, z_u = u_scorer.score_candidates(cands_b, precursor_mz=195.088, ms2_mzs=mzs, ms2_intens=its, ion_mode=1, is_timstof=True)
-            assert raw_u.shape == (4,) and z_u.shape == (4,)
-            assert np.all(np.isfinite(raw_u)) and np.all(np.isfinite(z_u))
+            raw_u, z_u, multi_u = score_multi_adduct_ultrams(
+                u_scorer,
+                cands_b,
+                [
+                    (195.088, mzs, its, 1, True, 1.0),
+                    (217.070, np.array([110.071, 152.057]), np.array([0.6, 1.0]), 1, True, 0.5),
+                ],
+                timstof_ppm_corr=0.0,
+            )
+            assert raw_u.shape == (4,) and z_u.shape == (4,) and multi_u.shape == (4,)
+            assert np.all(np.isfinite(raw_u)) and np.all(np.isfinite(z_u)) and np.all(np.isfinite(multi_u))
 
-            # Subformula + Multi-CE repro + Formula posterior + CIS + Stability + Frontier Weights
+            # Subformula + Multi-CE repro + Formula posterior + CIS + EvidenceRank + Stability + Frontier Weights
             m_m, m_i, m_r = merge_multi_ce_with_repro([(mzs, its), (np.array([110.071, 138.066]), np.array([0.5, 1.0]))], 195.088)
             assert spectral_entropy(m_i) > 0.0
             ent = spectral_entropy_similarity(m_m, m_i, mzs, its)
             assert 0.0 <= ent <= 1.0 + 1e-9
             sf = [score_subformula_feasibility(s, 195.088, m_m, m_i, ion_mode=1, tol_ppm=12.0, adduct="[M+H]+", repro_counts=m_r) for s in cands_b]
+            fe_b = [score_bond_cleavage_evidence(s, 195.088, m_m, m_i, ion_mode=1, adduct="[M+H]+")["frag_ev_asym"] for s in cands_b]
             prec_g, form_p = compute_formula_posterior(cands_b, 195.088, "[M+H]+", [x["subform_score"] for x in sf], expert_priors=z_u)
-            cis_r = score_contrastive_isomers(cands_b, 195.088, m_m, m_i)
+            cis_r = score_contrastive_isomers(cands_b, 195.088, m_m, m_i, timstof_ppm_corr=0.0)
             stab_det = compute_rank_stability_features(np.column_stack([np.array([0.9, 0.6, 0.4, 0.1]), np.zeros(4)]))
             assert stab_det["stab_top3_votes"][3] == 0.0 and stab_det["stab_top3_votes"][0] == 1.0
-            stab = compute_rank_stability_features(np.column_stack([np.array([0.9, 0.6, 0.4, 0.1]), z_u, np.array([x["subform_score"] for x in sf]), np.zeros(4)]))
+            stab = compute_rank_stability_features(np.column_stack([np.array([0.9, 0.6, 0.4, 0.1]), z_u, np.array([x["subform_score"] for x in sf]), np.array(fe_b)]))
             fdict = {
                 "ultrams_uhead_z": z_u,
                 "ultrams_uhead_raw": raw_u,
+                "multi_adduct_z": multi_u,
                 "subform_score": np.array([x["subform_score"] for x in sf]),
                 "neg_unexp_major": np.array([-x["unexplained_major"] for x in sf]),
                 "subform_rel_cov": np.array([x["subform_rel_cov"] for x in sf]),
                 "subform_tight_5ppm": np.array([x["subform_tight_5ppm"] for x in sf]),
                 "subform_mdr_score": np.array([x["subform_mdr_score"] for x in sf]),
                 "multi_ce_repro_cov": np.array([x["multi_ce_repro_cov"] for x in sf]),
+                "frag_ev_asym": np.array(fe_b),
                 "prec_ppm_gauss": prec_g,
                 "form_subform_post": form_p,
                 "cis_raw": cis_r,
@@ -1872,6 +2224,8 @@ def _run_offline_verification_gate(nb: dict[str, Any], meta: dict[str, Any]) -> 
                 "stab_mrr": stab["stab_mrr"],
                 "stab_top3_votes": stab["stab_top3_votes"],
                 "stab_loeo_min_mrr": stab["stab_loeo_min_mrr"],
+                "adduct_chem_prior": np.array([score_adduct_chemical_prior(s, ["[M+H]+"]) for s in cands_b]),
+                "isotope_m2_match": compute_isotope_m2_match(cands_b, m2_cl),
             }
             deltas = score_v18_frontier_features(fdict, regime="rich_pos", weights_cfg=cfg)
             assert np.all(np.isfinite(deltas))
@@ -1939,8 +2293,8 @@ def build_titan_v18_frontier() -> None:
         "# CASMI26 TITAN v18 0.55+ FRONTIER\n"
         "- **Base**: Exact `0.522` Base (`fcell_26` 5 PubChem slots `[2, 4, 6, 8, 10]`, `K=25`, Py3.13 shim, zero popularity leakage).\n"
         "- **Lever A**: Guarded DreaMS 725k Block-Cosine Pool Union (`casmi26-align-weights-1011` + `casmi26-align-train-inputs-1014`, `lib_max < 0.90`, RRF `K=8, KC=5, W=0.6`, `tautomer_metric_key` dedup).\n"
-        "- **Lever B**: UltraMS U-head CPU fp32 (`develuse/casmi26-ultrams-head-20261206`, `uhead.pt`, `tims_w=3.0` / `-1.5 ppm`) + `v18_frontier_weights.json` (40 zero-pop features incl. DreaMS v7-E2E, ISDB v5.0, Contrastive Isomer Judge, subformula MDR/posterior, multi-CE repro) + Leave-One-Expert-Out rank stability + `support_gated_rerank`.\n"
-        "- **Lever C**: Targeted Class-3 De Novo (`aideesis/casmi26-dn-model-v1`, `dnv1_best.pt` + biochemical reaction & regioisomer synthesis) triggered ONLY when `lib_max < 0.70` AND Rank-1 `unexplained_major > 0.50`, mass-feasible `<= 12 ppm`, injected at `rank3+` / tail.\n"
+        "- **Lever B**: UltraMS U-head CPU fp32 (`develuse/casmi26-ultrams-head-20261206`, `uhead.pt`, `tims_w=3.0` / `-1.5 ppm`, multi-adduct) + `v18_frontier_weights.json` (48 zero-pop features incl. DreaMS v7-E2E, ISDB v5.0, Contrastive Isomer Judge, <=2-bond cleavage EvidenceRank, M+2 halogen/sulfur isotope match, ICEBERG/GLACIER/Analog consensus, subformula MDR/posterior, multi-CE repro) + Leave-One-Expert-Out rank stability + `support_gated_rerank`.\n"
+        "- **Lever C**: Targeted Class-3 De Novo (`aideesis/casmi26-dn-model-v1`, `dnv1_best.pt` + 37 biochemical transforms & GEMS regioisomer synthesis ranked by EvidenceRank + UltraMS) triggered ONLY when `lib_max < 0.70` AND Rank-1 `unexplained_major > 0.50`, mass-feasible `<= 12 ppm`, injected at `rank3+` / tail.\n"
     )
 
     cells = [

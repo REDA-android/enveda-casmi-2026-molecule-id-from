@@ -438,6 +438,7 @@ class UltraMSUHeadScorer:
         ms2_intens: np.ndarray,
         ion_mode: int = 1,
         is_timstof: bool = True,
+        timstof_ppm_corr: float = -1.5,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return `(raw_scores, z_scores)` strictly on CPU float32 with 0 NaNs."""
         n = len(candidate_smiles)
@@ -460,6 +461,7 @@ class UltraMSUHeadScorer:
             ion_mode=int(ion_mode),
             n_bins=self.spec_dim,
             max_mz=self.max_mz,
+            timstof_ppm_corr=float(timstof_ppm_corr),
         )
         mol_mat = np.stack(
             [compute_mol_features(s, n_bits=self.mol_dim) for s in candidate_smiles],
@@ -501,6 +503,60 @@ class UltraMSUHeadScorer:
         else:
             z = np.zeros_like(raw)
         return raw, np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def score_multi_adduct_ultrams(
+    scorer: UltraMSUHeadScorer,
+    candidate_smiles: Sequence[str],
+    adduct_spectra: Sequence[tuple[float, np.ndarray, np.ndarray, int, bool, float]],
+    timstof_ppm_corr: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Score multiple adduct groups for one molecule and return (primary_raw, primary_z, multi_adduct_z).
+
+    Each item in `adduct_spectra` is `(precursor_mz, mzs, intens, ion_mode, is_timstof, quality_weight)`,
+    ordered primary-first. When >=2 adduct groups exist, computes a quality-weighted cross-adduct
+    z-score capturing independent secondary-polarity/adduct confirmation.
+    """
+    n = len(candidate_smiles)
+    zeros = np.zeros(n, dtype=np.float64)
+    if n == 0 or not adduct_spectra or not scorer.is_ready:
+        return zeros, zeros.copy(), zeros.copy()
+
+    raw_0, z_0 = scorer.score_candidates(
+        candidate_smiles,
+        precursor_mz=float(adduct_spectra[0][0]),
+        ms2_mzs=adduct_spectra[0][1],
+        ms2_intens=adduct_spectra[0][2],
+        ion_mode=int(adduct_spectra[0][3]),
+        is_timstof=bool(adduct_spectra[0][4]),
+        timstof_ppm_corr=float(timstof_ppm_corr),
+    )
+    if len(adduct_spectra) == 1:
+        return raw_0, z_0, z_0.copy()
+
+    acc_z = z_0 * max(0.1, float(adduct_spectra[0][5]))
+    acc_w = max(0.1, float(adduct_spectra[0][5]))
+    for pmz, mzs, its, ion_m, is_t, qw in adduct_spectra[1:3]:
+        _, z_g = scorer.score_candidates(
+            candidate_smiles,
+            precursor_mz=float(pmz),
+            ms2_mzs=mzs,
+            ms2_intens=its,
+            ion_mode=int(ion_m),
+            is_timstof=bool(is_t),
+            timstof_ppm_corr=float(timstof_ppm_corr),
+        )
+        w = max(0.1, float(qw))
+        acc_z += w * z_g
+        acc_w += w
+    multi_z = acc_z / max(acc_w, 1e-12)
+    sd = float(np.std(multi_z))
+    if sd > 1e-8 and np.isfinite(sd):
+        multi_z = np.clip((multi_z - float(np.mean(multi_z))) / sd, -4.0, 4.0)
+    else:
+        multi_z = z_0.copy()
+    return raw_0, z_0, np.nan_to_num(multi_z, nan=0.0, posinf=0.0, neginf=0.0)
+
 
 
 def score_v18_frontier_features(

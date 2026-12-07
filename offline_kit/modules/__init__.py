@@ -6,10 +6,12 @@ from .adduct_physics import (
     neutral_mass_from_adduct,
     normalize_adduct_name,
     precursor_mz_from_neutral,
+    score_adduct_chemical_prior,
 )
 from .analogue_transfer import scan_extlib_exact_and_analogues, score_candidates_by_analogues
 from .biochem_derivative import score_candidates_by_biochem_derivatives
 from .contrastive_isomer_judge import score_contrastive_isomers
+from .frag_evidence import compute_isotope_m2_match, score_bond_cleavage_evidence
 from .intrinsic_chemistry import (
     coconut_lotus_membership,
     ertl_np_and_sa,
@@ -24,6 +26,8 @@ from .rank_stability import compute_rank_stability_features, support_gated_reran
 from .smiles_validation import canonicalize_and_key, tautomer_metric_key, validate_and_dedup_top25
 from .spectral_coverage import compute_asymmetric_coverage
 from .spectrum_prep import (
+    deisotope_ms2_peaks,
+    detect_isotope_m2_signature,
     greedy_modified_cosine,
     merge_multi_ce_spectra,
     merge_multi_ce_with_repro,
@@ -44,7 +48,10 @@ __all__ = [
     "compute_asymmetric_coverage",
     "compute_formula_posterior",
     "compute_intra_query_features",
+    "compute_isotope_m2_match",
     "compute_rank_stability_features",
+    "deisotope_ms2_peaks",
+    "detect_isotope_m2_signature",
     "ertl_np_and_sa",
     "formula_exact_mass",
     "formula_rdbe_and_np_elem",
@@ -62,6 +69,8 @@ __all__ = [
     "preprocess_ms2_peaks",
     "propagate_network_consensus",
     "scan_extlib_exact_and_analogues",
+    "score_adduct_chemical_prior",
+    "score_bond_cleavage_evidence",
     "score_candidate_intrinsic",
     "score_candidates_by_analogues",
     "score_candidates_by_biochem_derivatives",

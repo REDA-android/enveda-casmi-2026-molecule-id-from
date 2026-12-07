@@ -101,3 +101,62 @@ def adduct_ppm_error(
     if nm is None or nm <= 0.0:
         return None
     return (float(cand_exact_mass) - nm) / nm * 1e6
+
+
+_ADDUCT_CHEM_PATTS: dict[str, tuple[str, ...]] | None = None
+
+
+def _get_adduct_chem_patts():
+    global _ADDUCT_CHEM_PATTS
+    if _ADDUCT_CHEM_PATTS is not None:
+        return _ADDUCT_CHEM_PATTS
+    from rdkit import Chem
+
+    raw = {
+        "aliph_oh": ("[CX4][OX2H1]", "[OX2H1]"),
+        "acid": ("[CX3](=O)[OX2H1,OX1-]", "c[OX2H1]", "[SX4](=O)(=O)[OX2H1,OX1-]", "[PX4](=O)[OX2H1,OX1-]"),
+        "base_n": ("[NX3;H2,H1,H0;!$(NC=O);!$(NS=O)]", "[nX2]", "[NX4+]"),
+        "o_coord": ("[CX3](=O)", "[OX2]([#6])[#6]", "[OX2H1]"),
+    }
+    compiled: dict[str, list[Any]] = {}
+    for k, smarts_list in raw.items():
+        compiled[k] = [p for p in (Chem.MolFromSmarts(s) for s in smarts_list) if p is not None]
+    _ADDUCT_CHEM_PATTS = compiled  # type: ignore[assignment]
+    return _ADDUCT_CHEM_PATTS
+
+
+def score_adduct_chemical_prior(
+    mol_or_smiles: Any,
+    observed_adducts: list[str] | tuple[str, ...],
+) -> float:
+    """Zero-pop structural compatibility with observed adduct species (water-loss, Na/NH4/K, dual polarity)."""
+    from rdkit import Chem
+
+    mol = mol_or_smiles if isinstance(mol_or_smiles, Chem.Mol) else Chem.MolFromSmiles(str(mol_or_smiles))
+    if mol is None or not observed_adducts:
+        return 0.0
+    patts = _get_adduct_chem_patts()
+    has_oh = any(mol.HasSubstructMatch(p) for p in patts["aliph_oh"])
+    has_acid = any(mol.HasSubstructMatch(p) for p in patts["acid"])
+    has_base = any(mol.HasSubstructMatch(p) for p in patts["base_n"])
+    has_o = any(mol.HasSubstructMatch(p) for p in patts["o_coord"]) or any(a.GetAtomicNum() == 8 for a in mol.GetAtoms())
+
+    adds_norm = [normalize_adduct_name(str(a)) or str(a).strip() for a in observed_adducts if str(a).strip()]
+    has_pos = any(a.endswith("+") for a in adds_norm)
+    has_neg = any(a.endswith("-") for a in adds_norm)
+    has_h2o_loss = any("H2O" in a for a in adds_norm)
+    has_salt_nh4 = any(any(t in a for t in ("[M+Na]+", "[M+K]+", "[M+NH4]+")) for a in adds_norm)
+
+    score = 0.0
+    if has_h2o_loss:
+        score += 0.35 if has_oh else -0.35
+    if has_salt_nh4:
+        score += 0.25 if has_o else -0.30
+    if has_pos and has_neg:
+        # Observed in BOTH ESI+ and ESI- -> amphoteric or dual O/N heteroatom structures strongly favored
+        if (has_acid or has_o) and (has_base or any(a.GetAtomicNum() == 7 for a in mol.GetAtoms())):
+            score += 0.35
+        elif not has_o and not has_base:
+            score -= 0.30
+    return float(max(-0.5, min(1.0, score)))
+

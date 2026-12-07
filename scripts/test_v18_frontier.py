@@ -160,9 +160,159 @@ def main() -> None:
         assert len(tk_a) == len(set(tk_a)) and len(res_a) == 3 and all(np.isfinite(list(cos_a.values())))
         print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
 
-        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS 4263 + tims_w=3.0) + v18_frontier_weights (40f, 0-pop, ertl_np_z>=0, 0 NaNs)
+        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS 4263 + tims_w=3.0) + v18_frontier_weights (48f, 0-pop, ertl_np_z>=0, 0 NaNs)
         v18_cfg = load_v18_frontier_weights()
-        assert len(v18_cfg["feature_names"]) == 40 and v18_cfg["zero_popularity_verified"] is True
+        assert len(v18_cfg["feature_names"]) == 48 and v18_cfg["zero_popularity_verified"] is True
+        import json as _tjson
+        import tempfile as _ttmp
+        from pathlib import Path as _TPath
+        import numpy as _tnp
+        import pandas as _tpd
+        import torch as _ttorch
+        import torch.nn as _tnn
+        from offline_kit.modules import (
+            compute_isotope_m2_match as _t_m2_match,
+            deisotope_ms2_peaks as _t_deiso,
+            detect_isotope_m2_signature as _t_detect_m2,
+            score_adduct_chemical_prior as _t_add_prior,
+            score_bond_cleavage_evidence as _t_evid,
+            score_subformula_feasibility as _t_subf,
+        )
+        from offline_kit.modules.denovo_class3 import _compiled_class3_reactions as _t_rxns
+        from offline_kit.modules.subformula_feasibility import _candidate_ion_shifts as _t_shifts
+        from offline_kit.modules.ultrams_uhead import UltraMSUHeadScorer as _TUHead, score_multi_adduct_ultrams as _t_multi_u
+
+        # Check all 37 Class-3 biochemical transforms compile cleanly
+        rxns_c3 = _t_rxns()
+        assert len(rxns_c3) >= 37, f"Expected >=37 Class-3 reactions, got {len(rxns_c3)}"
+
+        # Check [F+NH4]+ and [F+HCOO]- subformula shifts
+        nh4_sh = _t_shifts(ion_mode=1, adduct="[M+NH4]+")
+        hcoo_sh = _t_shifts(ion_mode=-1, adduct="[M+HCOO]-")
+        assert len(nh4_sh) == 3 and min(nh4_sh) < -17.0
+        assert len(hcoo_sh) == 3 and min(hcoo_sh) < -44.0
+        # Ethyl benzoate [M+NH4]+ holding NH4+ on fragment (m/z 123.0441 + 17.02655 = 140.07065)
+        sf_nh4 = _t_subf("O=C(OCC)c1ccccc1", precursor_mz=168.1019, ms2_mzs=_tnp.array([105.0335, 140.0706]), ms2_intens=_tnp.array([1.0, 0.5]), ion_mode=1, adduct="[M+NH4]+")
+        assert sf_nh4["subform_cov"] >= 0.99
+
+        # EvidenceRank: separate structural isomers (ethyl benzoate vs p-tolyl acetate) AND flavonoid 5,7-diOH RDA
+        fe_eb = _t_evid("O=C(OCC)c1ccccc1", 151.0754, _tnp.array([105.0335, 123.0441]), _tnp.array([1.0, 0.45]), ion_mode=1, adduct="[M+H]+")
+        fe_pt = _t_evid("CC(=O)Oc1ccc(C)cc1", 151.0754, _tnp.array([105.0335, 123.0441]), _tnp.array([1.0, 0.45]), ion_mode=1, adduct="[M+H]+")
+        assert fe_eb["frag_ev_asym"] > fe_pt["frag_ev_asym"] + 0.1
+        # Naringenin (5,7-diOH flavanone, M=272.0685) -> RDA [1,3A]+ m/z 153.0182 and [1,3B]+ m/z 119.0491 vs positional isomer without B-ring mono-OH
+        fe_nar = _t_evid("O=C1CC(c2ccc(O)cc2)Oc2cc(O)cc(O)c12", 273.0757, _tnp.array([153.0182, 119.0491]), _tnp.array([1.0, 0.7]), ion_mode=1, adduct="[M+H]+")
+        assert fe_nar["frag_ev_top5_hit"] == 1.0 and fe_nar["frag_ev_unexp_major"] == 0.0 and fe_nar["frag_ev_cov"] >= 0.59
+
+        # Deisotoping + Cl/Br M+2 isotope signature + adduct chemical prior
+        dmz, dmi = _t_deiso(_tnp.array([105.0335, 106.0368, 123.0441]), _tnp.array([1.0, 0.08, 0.5]))
+        assert len(dmz) == 2 and _tnp.allclose(dmz, [105.0335, 123.0441], atol=1e-4)
+        m2_s = _t_detect_m2(_tnp.array([138.9945, 140.9916]), _tnp.array([1.0, 0.32]))
+        assert m2_s > 0.50
+        m2_scores = _t_m2_match(["O=C(O)c1ccc(Cl)cc1", "O=C(O)c1ccccc1"], m2_s)
+        assert m2_scores[0] > m2_scores[1]
+        assert _t_add_prior("OC1=CC=CC=C1", ["[M-H2O+H]+"]) >= _t_add_prior("c1ccccc1", ["[M-H2O+H]+"])
+        assert _t_add_prior("O=C(OCC)c1ccccc1", ["[M+NH4]+"]) > 0.0
+
+        # End-to-end mock Kaggle run executing notebook Lever B + Lever C functions on offline_kit + ICE/GL/Analog/Evidence/ExtlibExact/VT
+        class _TMockU(_tnn.Module):
+            def __init__(self):
+                super().__init__()
+                self.spec_proj = _tnn.Linear(128, 32)
+                self.mol_proj = _tnn.Linear(128, 32)
+
+        with _ttmp.TemporaryDirectory() as _td:
+            _tp = _TPath(_td)
+            _in = _tp / "input"
+            _wk = _tp / "work"
+            (_in / "casmi26-ultrams-head-20261206").mkdir(parents=True)
+            (_in / "casmi26-dn-model-v1").mkdir(parents=True)
+            (_wk / "ice_work").mkdir(parents=True)
+            (_wk / "gl_work").mkdir(parents=True)
+            _ttorch.manual_seed(4)
+            _ttorch.save({"state_dict": _TMockU().state_dict(), "config": {"spec_dim": 128, "mol_dim": 128, "temperature": 2.0}}, _in / "casmi26-ultrams-head-20261206" / "uhead.pt")
+            _ttorch.save({"state_dict": {"dec.weight": _ttorch.zeros((4, 4))}, "config": {"spec_dim": 128}}, _in / "casmi26-dn-model-v1" / "dnv1_best.pt")
+
+            _u_tmp = _TUHead(_in / "casmi26-ultrams-head-20261206" / "uhead.pt", tims_w=3.0)
+            _, _zu, _mu = _t_multi_u(
+                _u_tmp,
+                ["O=C(OCC)c1ccccc1", "CC(=O)Oc1ccc(C)cc1"],
+                [(151.0754, _tnp.array([105.0335, 123.0441]), _tnp.array([1.0, 0.45]), 1, True, 1.0),
+                 (168.1019, _tnp.array([105.0335, 140.0706]), _tnp.array([1.0, 0.5]), 1, True, 0.6)],
+                timstof_ppm_corr=0.0,
+            )
+            assert _tnp.all(_tnp.isfinite(_zu)) and _tnp.all(_tnp.isfinite(_mu))
+
+            _c_eb = "O=C(OCC)c1ccccc1"
+            _c_pt = "CC(=O)Oc1ccc(C)cc1"
+            _c_i3 = "CC(=O)c1ccc(OC)cc1"
+            _c_i4 = "COc1ccccc1C(=O)C"
+            _c_caf = "Cn1cnc2c1c(=O)n(C)c(=O)n2C"
+            _c_xyl = "Cc1ccc(C)cc1"
+            _te_df = _tpd.DataFrame([
+                {"molecule_id": "M_EXT", "precursor_mz": 195.0879, "adduct": "[M+H]+", "ionization_mode": "positive", "instrument_type": "timsTOF", "base_peak_intensity": 50000.0,
+                 "ms2_mzs": [110.071, 138.066, 195.088], "ms2_normalized_intensities": [0.5, 1.0, 0.2]},
+                {"molecule_id": "M_ISO", "precursor_mz": 151.0756, "adduct": "[M+H]+", "ionization_mode": "positive", "instrument_type": "timsTOF", "base_peak_intensity": 20000.0,
+                 "ms2_mzs": [51.023, 77.0386, 95.012, 105.0335, 121.028, 123.0441], "ms2_normalized_intensities": [0.1, 0.3, 0.08, 1.0, 0.05, 0.6]},
+                {"molecule_id": "M_ISO", "precursor_mz": 168.1021, "adduct": "[M+NH4]+", "ionization_mode": "positive", "instrument_type": "timsTOF", "base_peak_intensity": 10000.0,
+                 "ms2_mzs": [105.0335, 140.0706], "ms2_normalized_intensities": [1.0, 0.4]},
+                {"molecule_id": "M_DN", "precursor_mz": 109.06495, "adduct": "[M+H]+", "ionization_mode": "positive", "instrument_type": "timsTOF", "base_peak_intensity": 15000.0,
+                 "ms2_mzs": [79.054, 94.041], "ms2_normalized_intensities": [0.3, 1.0]},
+            ])
+            _te_df.to_parquet(_in / "test.parquet", index=False)
+            _tpd.DataFrame([
+                {"molecule_id": "M_EXT", "smiles": f"{_c_caf};{_c_eb}"},
+                {"molecule_id": "M_ISO", "smiles": f"{_c_pt};{_c_eb};{_c_i3};{_c_i4}"},
+                {"molecule_id": "M_DN", "smiles": f"{_c_xyl};{_c_pt}"},
+            ]).to_csv(_wk / "submission.csv", index=False)
+            (_wk / "base_regime_meta.json").write_text(_tjson.dumps({"M_EXT": 0.40, "M_ISO": 0.50, "M_DN": 0.40}))
+            # Simulate Cell 40 exact extlib promotion lock on M_EXT (>= 0.90)
+            (_wk / "extlib_exact_meta.json").write_text(_tjson.dumps({"M_EXT": 0.96}))
+            (_wk / "v18_dreams_scores.json").write_text(_tjson.dumps({
+                "M_ISO": {
+                    tautomer_metric_key(_c_eb): 0.88,
+                    tautomer_metric_key(_c_pt): 0.30,
+                    tautomer_metric_key(_c_i3): 0.28,
+                    tautomer_metric_key(_c_i4): 0.25,
+                }
+            }))
+            (_wk / "ice_work" / "ice_out.json").write_text(_tjson.dumps({"M_ISO": {_c_eb: 0.91, _c_pt: 0.25, _c_i3: 0.22, _c_i4: 0.20}}))
+            (_wk / "gl_work" / "gl_out.json").write_text(_tjson.dumps({"M_ISO": {_c_eb: 0.88, _c_pt: 0.30, _c_i3: 0.25, _c_i4: 0.24}}))
+            (_wk / "analog_cands.json").write_text(_tjson.dumps({
+                "M_ISO": {
+                    "direct": 0.5,
+                    "cands": {
+                        tautomer_metric_key(_c_eb): 0.90,
+                        tautomer_metric_key(_c_pt): 0.20,
+                        tautomer_metric_key(_c_i3): 0.18,
+                        tautomer_metric_key(_c_i4): 0.15,
+                    },
+                }
+            }))
+            (_wk / "vt_lists.json").write_text(_tjson.dumps({"M_DN": {"smiles": ["COc1ccccc1"]}}))
+            (_wk / "extlib_1m_analogues.json").write_text(_tjson.dumps({"M_DN": [[0.85, 4, "Oc1ccccc1", 14.01565]]}))
+            _tpd.DataFrame([
+                {"molecule_id": "M_EXT", "metric_key": tautomer_metric_key(_c_caf), "main_rank": 1, "engine2_rank": 1},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "main_rank": 1, "engine2_rank": 2},
+            ]).to_parquet(_wk / "frozen_candidate_evidence.parquet", index=False)
+            _tpd.DataFrame([{"molecule_id": "M_ISO", "new_promote": True}]).to_csv(_wk / "pubchem_promotion_audit.csv", index=False)
+
+            _nb_path = _TPath(__file__).resolve().parents[1] / "kaggle" / "casmi-titan-v18-055-frontier" / "casmi_titan_v18_055_frontier.ipynb"
+            _nb_obj = _tjson.loads(_nb_path.read_text(encoding="utf-8"))
+            _b_src = "".join(_nb_obj["cells"][-2].get("source", [])).replace("_apply_v18_lever_b_ultrams_and_frontier_fusion()\n", "")
+            _c_src = "".join(_nb_obj["cells"][-1].get("source", [])).replace("_apply_v18_lever_c_denovo_and_finalize()\n", "")
+            _ns_b = {"__builtins__": __builtins__}
+            exec(compile(_b_src, "nb_lever_b", "exec"), _ns_b)
+            _ns_b["_apply_v18_lever_b_ultrams_and_frontier_fusion"](input_root=str(_in), root_dir=str(_wk))
+            _ns_c = {"__builtins__": __builtins__}
+            exec(compile(_c_src, "nb_lever_c", "exec"), _ns_c)
+            _ns_c["_apply_v18_lever_c_denovo_and_finalize"](input_root=str(_in), root_dir=str(_wk))
+
+            _sub_final = _tpd.read_csv(_wk / "submission.csv")
+            _by_id = dict(zip(_sub_final["molecule_id"], _sub_final["smiles"]))
+            assert _by_id["M_EXT"].split(";")[0] == _c_caf, "extlib_exact_meta lock must protect M_EXT!"
+            assert _by_id["M_ISO"].split(";")[0] == _c_eb, f"Expected ethyl benzoate unlocked to Rank-1, got {_by_id['M_ISO']}"
+            assert "COc1ccccc1" in _by_id["M_DN"].split(";")[2:], f"Expected anisole injected at rank3+, got {_by_id['M_DN']}"
+
         assert v18_cfg["preserve_base_slots"] == [2, 4, 6, 8, 10] and v18_cfg["preserve_base_top_k"] == 25
         np_i = v18_cfg["feature_names"].index("ertl_np_z")
         for wk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
@@ -203,7 +353,7 @@ def main() -> None:
             assert np.all(np.isfinite(raw_d)) and np.all(np.isfinite(z_d)) and np.all(np.isfinite(raw_j)) and np.all(np.isfinite(z_j))
             deltas_b = score_v18_frontier_features({"ultrams_uhead_z": z_d, "ultrams_uhead_raw": raw_d}, regime="sparse", weights_cfg=v18_cfg)
             assert np.all(np.isfinite(deltas_b))
-            print(f"[6/8 LEVER B ULTRAMS CPU FP32 (40f + BN + 4263 + tims_w) OK] dual={sc_dual.mode}, joint={sc_joint.mode}, 0 NaNs")
+            print(f"[6/8 LEVER B ULTRAMS CPU FP32 (48f + BN + 4263 + tims_w) OK] dual={sc_dual.mode}, joint={sc_joint.mode}, 0 NaNs")
 
         # [7/8] LEVER C: Trigger gate + <=12 ppm mass filter + biochemical/regioisomer synthesis + rank3+/tail injection
         assert should_trigger_denovo(0.69, 0.51) is True

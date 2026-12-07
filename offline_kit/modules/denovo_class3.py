@@ -141,9 +141,25 @@ def _compiled_class3_reactions() -> list[tuple[str, float, Any]]:
         ("deglycosylation", -162.052824, "[c,C:1]OC1OC(CO)C(O)C(O)C1O>>[*:1]O"),
         ("O_glucuronidation", 176.032088, "[c,C:1][OX2H1]>>[*:1]OC1OC(C(=O)O)C(O)C(O)C1O"),
         ("deglucuronidation", -176.032088, "[c,C:1]OC1OC(C(=O)[OX2H1,OX1-])C(O)C(O)C1O>>[*:1]O"),
+        ("O_pentosylation", 132.042259, "[c,C:1][OX2H1]>>[*:1]OC1OCC(O)C(O)C1O"),
+        ("O_rhamnosylation", 146.057909, "[c,C:1][OX2H1]>>[*:1]OC1OC(C)C(O)C(O)C1O"),
+        ("O_malonylation", 86.000394, "[OX2H1:1]>>[O:1]C(=O)CC(=O)O"),
+        ("demalonylation", -86.000394, "[O:1]C(=O)CC(=O)[OX2H1,OX1-]>>[*:1]"),
+        ("C_prenylation", 68.062600, "[c;H1:1]>>[c:1]CC=C(C)C"),
+        ("O_prenylation", 68.062600, "[OX2H1:1]>>[O:1]CC=C(C)C"),
+        ("deprenylation", -68.062600, "[c,O:1]CC=C(C)C>>[*:1]"),
+        ("O_coumaroylation", 146.036779, "[OX2H1:1]>>[O:1]C(=O)/C=C/c1ccc(O)cc1"),
+        ("O_caffeoylation", 162.031694, "[OX2H1:1]>>[O:1]C(=O)/C=C/c1ccc(O)c(O)c1"),
+        ("O_feruloylation", 176.047344, "[OX2H1:1]>>[O:1]C(=O)/C=C/c1ccc(O)c(OC)c1"),
+        ("O_galloylation", 152.010959, "[OX2H1:1]>>[O:1]C(=O)c1cc(O)c(O)c(O)c1"),
         ("dehydration", -18.010565, "[CX4:1]([OX2H1])[CX4;H1,H2:2]>>[C:1]=[C:2]"),
+        ("hydration", 18.010565, "[C:1]=[C:2]>>[C:1](O)[C:2]"),
         ("hydrogenation", 2.015650, "[C:1]=[C:2]>>[C:1][C:2]"),
         ("dehydrogenation", -2.015650, "[CX4;H1,H2:1]-[CX4;H1,H2:2]>>[C:1]=[C:2]"),
+        ("carboxylation", 43.989829, "[c;H1:1]>>[c:1]C(=O)O"),
+        ("decarboxylation", -43.989829, "[c,C:1]C(=O)[OX2H1,OX1-]>>[*:1]"),
+        ("formylation", 27.994915, "[c,N,O;H1,H2:1]>>[*:1]C=O"),
+        ("ethylation", 28.031300, "[OX2H1:1]>>[O:1]CC"),
     ]
     out: list[tuple[str, float, Any]] = []
     for name, dm, rsmarts in specs:
@@ -156,8 +172,8 @@ def _compiled_class3_reactions() -> list[tuple[str, float, Any]]:
     return out
 
 
-def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 12) -> list[str]:
-    """Generate formula-preserving aromatic substituent-shift isomers (GEMS-inspired 1-hop edits)."""
+def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 16) -> list[str]:
+    """Generate formula-preserving aromatic substituent-shift isomers (-OH, -CH3, -OCH3, -NH2, -F/Cl/Br)."""
     if mol is None or mol.GetNumAtoms() > 75:
         return []
     arom_chs = [
@@ -168,18 +184,25 @@ def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 12) -> list[str]:
     if not arom_chs:
         return []
 
-    mobile_substs: list[tuple[int, int, int]] = []  # (nbr_idx, term_idx, atomic_num)
+    mobile_substs: list[tuple[int, int]] = []  # (arom_c_idx, subst_root_idx)
     for a in mol.GetAtoms():
-        if a.GetDegree() != 1:
+        if a.GetIsAromatic() or a.GetIdx() >= mol.GetNumAtoms():
             continue
-        anu = int(a.GetAtomicNum())
-        if anu not in (8, 9, 17, 35, 6):
-            continue
-        if a.GetTotalNumHs() != {"6": 3, "8": 1, "9": 0, "17": 0, "35": 0}[str(anu)]:
-            continue
-        nbr = a.GetNeighbors()[0]
-        if nbr.GetIsAromatic() and nbr.GetSymbol() == "C":
-            mobile_substs.append((nbr.GetIdx(), a.GetIdx(), anu))
+        nbrs = a.GetNeighbors()
+        # Terminal single-atom substituents (-OH, -CH3, -NH2, -F, -Cl, -Br)
+        if a.GetDegree() == 1:
+            anu = int(a.GetAtomicNum())
+            if anu in (6, 7, 8, 9, 17, 35) and a.GetTotalNumHs() == {6: 3, 7: 2, 8: 1, 9: 0, 17: 0, 35: 0}[anu]:
+                nbr = nbrs[0]
+                if nbr.GetIsAromatic() and nbr.GetSymbol() == "C":
+                    mobile_substs.append((nbr.GetIdx(), a.GetIdx()))
+        # Aromatic methoxy (-OCH3): degree-2 oxygen bonded to one aromatic C and one terminal -CH3
+        elif a.GetDegree() == 2 and a.GetAtomicNum() == 8:
+            ar_nbrs = [nb for nb in nbrs if nb.GetIsAromatic() and nb.GetSymbol() == "C"]
+            me_nbrs = [nb for nb in nbrs if (not nb.GetIsAromatic()) and nb.GetAtomicNum() == 6 and nb.GetDegree() == 1 and nb.GetTotalNumHs() == 3]
+            if len(ar_nbrs) == 1 and len(me_nbrs) == 1:
+                mobile_substs.append((ar_nbrs[0].GetIdx(), a.GetIdx()))
+
     if not mobile_substs:
         return []
 
@@ -187,7 +210,7 @@ def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 12) -> list[str]:
     out: list[str] = []
     base_can = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
     seen.add(base_can)
-    for src_nbr, term_idx, anu in mobile_substs[:4]:
+    for src_nbr, term_idx in mobile_substs[:6]:
         for dst_idx in arom_chs:
             if dst_idx == src_nbr:
                 continue
@@ -476,13 +499,13 @@ def synthesize_class3_mass_feasible_candidates(
                 except Exception:
                     continue
 
-        for seed_s in list(seed_smiles)[:3]:
+        for seed_s in list(seed_smiles)[:5]:
             mol_s = Chem.MolFromSmiles(str(seed_s or ""))
             if mol_s is None:
                 continue
             m_s = float(rdMolDescriptors.CalcExactMolWt(mol_s))
             if abs(m_s - m_target) <= max(0.05, m_target * max(float(ppm_tol), 25.0) * 1e-6):
-                raw_pool.extend(_generate_gems_regioisomers(mol_s, max_out=12))
+                raw_pool.extend(_generate_gems_regioisomers(mol_s, max_out=16))
 
     max_unexp = 0.75
     if np.isfinite(r1_unexplained_major) and float(r1_unexplained_major) < 1.0:
@@ -499,6 +522,21 @@ def synthesize_class3_mass_feasible_candidates(
         timstof_ppm_corr=float(timstof_ppm_corr),
         max_unexplained_major=max_unexp,
     )
+    if feasible:
+        from .frag_evidence import score_bond_cleavage_evidence
+
+        for row_f in feasible:
+            fe = score_bond_cleavage_evidence(
+                row_f["smiles"],
+                precursor_mz=float(precursor_mz),
+                ms2_mzs=np.asarray(ms2_mzs, dtype=np.float64),
+                ms2_intens=np.asarray(ms2_intens, dtype=np.float64),
+                ion_mode=int(ion_mode),
+                adduct=str(adduct),
+            )
+            row_f["frag_ev_asym"] = float(fe["frag_ev_asym"])
+            row_f["_rank_score"] = float(row_f["subform_score"]) + 0.35 * float(fe["frag_ev_asym"])
+        feasible.sort(key=lambda r: (-r["_rank_score"], r["ppm_error"]))
     return feasible[: int(max_candidates)]
 
 

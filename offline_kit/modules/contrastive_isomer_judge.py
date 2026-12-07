@@ -38,6 +38,13 @@ _CONTRASTIVE_MOTIFS: list[tuple[str, str, tuple[float, ...], float, bool]] = [
     ("benzyl_tropylium", "[OX2,NX3][CH2]c1ccccc1", (91.054775, 92.062600), 1.2, False),
     ("indole_core", "c1ccc2[nH]ccc2c1", (), 1.2, False),
     ("phosphocholine", "[OX2][PX4](=O)([OX2,OX1-])[OX2][CH2][CH2][NX4+]([CH3])([CH3])[CH3]", (183.066044,), 1.6, False),
+    ("flavonoid_57_diOH_RDA", "Oc1cc(O)c2c(=O)cc(-[#6])oc2c1", (), 1.8, False),
+    ("galloyl_ester", "Oc1cc(C(=O)[OX2][#6])cc(O)c1O", (152.010959, 170.021524), 1.9, True),
+    ("caffeoyl_ester", "Oc1ccc(/C=C/C(=O)[OX2][#6])cc1O", (162.031694, 180.042259), 1.7, True),
+    ("coumaroyl_ester", "Oc1ccc(/C=C/C(=O)[OX2][#6])cc1", (146.036779, 164.047344), 1.6, True),
+    ("feruloyl_ester", "COc1cc(/C=C/C(=O)[OX2][#6])ccc1O", (176.047344, 194.057909), 1.6, True),
+    ("malonyl_conjugate", "[OX2][CX3](=O)[CH2][CX3](=O)[OX2H1,OX1-]", (86.000394, 43.989829), 1.7, True),
+    ("acylcarnitine", "[NX4+]([CH3])([CH3])([CH3])[CH2][CH]([OX2][CX3]=O)[CH2][CX3](=O)[OX2H1,OX1-]", (59.073499,), 1.8, False),
 ]
 
 # Companion diagnostic low-m/z product ions (positively or negatively charged exact m/z):
@@ -52,6 +59,12 @@ _DIAGNOSTIC_FRAG_IONS: dict[str, tuple[float, ...]] = {
     "benzyl_tropylium": (91.054227, 65.038577),
     "indole_core": (130.065125, 132.080775, 117.057300),
     "phosphocholine": (184.073322, 125.000370, 86.096425),
+    "flavonoid_57_diOH_RDA": (153.018235, 151.003682),
+    "galloyl_ester": (153.018235, 169.014247, 125.024417),
+    "caffeoyl_ester": (163.038971, 179.034982, 135.045153),
+    "coumaroyl_ester": (147.044056, 163.040068, 119.050239),
+    "feruloyl_ester": (177.054621, 193.050633),
+    "acylcarnitine": (85.028406, 144.101905),
 }
 
 

@@ -41,6 +41,9 @@ _E_MASS = 0.000548579909
 _NA_MASS = 22.989769282
 _K_MASS = 38.963706486
 _CL_MASS = 34.968852682
+_NH4_MASS = 18.034374133  # N + 4*H
+_HCOO_MASS = 44.997654272  # C + H + 2*O
+_HAC_MASS = 59.013304336   # C2 + H3 + 2*O
 
 
 @lru_cache(maxsize=8192)
@@ -107,18 +110,23 @@ def _enumerate_subformula_masses(formula: str, max_h_shift: int = 2) -> np.ndarr
 
 def _candidate_ion_shifts(ion_mode: int, adduct: str | None) -> list[float]:
     """Return neutral-mass shifts (obs_mz + shift = neutral fragment mass) for adduct."""
+    add_u = str(adduct or "").upper()
     if ion_mode >= 0:
         shifts = [-_H_MASS + _E_MASS, _E_MASS]  # [F+H]+ and radical [F]+.
-        add_u = str(adduct or "").upper()
+        if "NH4" in add_u:
+            shifts.append(-_NH4_MASS + _E_MASS)
         if "NA" in add_u:
             shifts.append(-_NA_MASS + _E_MASS)
         if "K" in add_u:
             shifts.append(-_K_MASS + _E_MASS)
         return shifts
     shifts = [_H_MASS - _E_MASS, -_E_MASS]  # [F-H]- and radical [F]-.
-    add_u = str(adduct or "").upper()
     if "CL" in add_u:
         shifts.append(-_CL_MASS - _E_MASS)
+    if "FA" in add_u or "CH2O2" in add_u or "HCOO" in add_u:
+        shifts.append(-_HCOO_MASS - _E_MASS)
+    if "HAC" in add_u or "C2H4O2" in add_u or "OAC" in add_u:
+        shifts.append(-_HAC_MASS - _E_MASS)
     return shifts
 
 
