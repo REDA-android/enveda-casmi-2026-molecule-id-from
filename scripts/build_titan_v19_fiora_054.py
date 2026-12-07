@@ -31,19 +31,17 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from build_titan_v15_ultimate import MOUNT_OFFLINE_KIT_HELPER
-from build_titan_v17_dreams_union import _extract_kz532_bkp_b64
 from build_titan_v18_0531_union import (
     REF_531_META,
     REF_531_NB,
     V18_EXTLIB646K_EXACT_CELL,
-    build_v18_dreams_union_cell,
 )
 
 V19_PREFLIGHT_CELL = (
     MOUNT_OFFLINE_KIT_HELPER
     + r'''
 # ============================================================
-# TITAN v19 FAIL-FAST PREFLIGHT (< 10s, RDKit-Safe)
+# TITAN v19 CLEAN FAIL-FAST PREFLIGHT (< 10s, RDKit-Safe)
 # ============================================================
 def _v19_preflight(input_root='/kaggle/input'):
     import time as _t
@@ -57,18 +55,12 @@ def _v19_preflight(input_root='/kaggle/input'):
     gnps = sorted(ir.rglob('gnps_cc0_trainschema.parquet'))
     mb = sorted([p for p in ir.rglob('spectra.parquet') if 'massbank-lib-own' in str(p).lower()])
     assert gnps or mb, 'FATAL PREFLIGHT: extlib-646k parquets missing!'
-    ck = sorted(ir.rglob('embedding_model.ckpt'))
-    ad = sorted([p for p in ir.rglob('model.pt') if 'dreams__control' in str(p)])
-    mv = sorted(ir.rglob('mol_vectors.npy'))
-    pt = sorted(ir.rglob('pool_table.parquet'))
-    pm = sorted(ir.rglob('pool_masses.npy'))
-    assert ck and ad and mv and pt and pm, 'FATAL PREFLIGHT: missing DreaMS-Union 725k assets!'
     fi_state = sorted(ir.rglob('fiora_OS_v1.0.0_state.pt'))
     fi_score = sorted(ir.rglob('fiora_score.py'))
     assert fi_state and fi_score, f'FATAL PREFLIGHT: casmi26-fiora-os-v1 missing (state={fi_state}, score={fi_score})!'
     print(
-        f'[TITAN v19 PREFLIGHT PASS in {_t.time()-t0:.1f}s] offline_kit_v4 OK | '
-        f'extlib(GNPS={len(gnps)}, MB26={len(mb)}) OK | DreaMS-Union 725k OK | FIORA OS v1.0.0 OK!',
+        f'[TITAN v19 CLEAN PREFLIGHT PASS in {_t.time()-t0:.1f}s] offline_kit_v4 OK | '
+        f'extlib(GNPS={len(gnps)}, MB26={len(mb)}) OK | FIORA OS v1.0.0 OK!',
         flush=True,
     )
 
@@ -264,7 +256,7 @@ _apply_v19_fiora_isomer_rerank()
 )
 
 
-def run_v19_offline_gate(dreams_cell: str) -> None:
+def run_v19_offline_gate() -> None:
     orig_conn, orig_create = socket.socket.connect, socket.create_connection
 
     def _blk(*a, **kw):
@@ -275,7 +267,6 @@ def run_v19_offline_gate(dreams_cell: str) -> None:
     try:
         ast.parse(V19_PREFLIGHT_CELL)
         ast.parse(V18_EXTLIB646K_EXACT_CELL)
-        ast.parse(dreams_cell)
         ast.parse(V19_FIORA_ISOMER_CELL)
 
         pf_ns, fi_ns = {}, {}
@@ -286,26 +277,17 @@ def run_v19_offline_gate(dreams_cell: str) -> None:
             mock_in = Path(td) / "mock_in"
             for d in (
                 "casmi26-massbank-lib-own",
-                "casmi26-align-weights-1011/runs/dreams__control",
-                "casmi26-align-train-inputs-1014",
                 "casmi26-fiora-os-v1/models",
                 "casmi26-fiora-os-v1/scorer",
             ):
                 (mock_in / d).mkdir(parents=True)
             (mock_in / "casmi26-offline-science-kit").symlink_to(REPO_ROOT / "offline_kit")
             (mock_in / "casmi26-massbank-lib-own/spectra.parquet").write_bytes(b"ok")
-            (mock_in / "casmi26-align-weights-1011/embedding_model.ckpt").write_bytes(b"ok")
-            (mock_in / "casmi26-align-weights-1011/runs/dreams__control/model.pt").write_bytes(b"ok")
-            (mock_in / "casmi26-align-weights-1011/pool_table.parquet").write_bytes(b"ok")
-            (mock_in / "casmi26-align-weights-1011/pool_masses.npy").write_bytes(b"ok")
-            (mock_in / "casmi26-align-train-inputs-1014/mol_vectors.npy").write_bytes(b"ok")
             (mock_in / "casmi26-fiora-os-v1/models/fiora_OS_v1.0.0_state.pt").write_bytes(b"ok")
             (mock_in / "casmi26-fiora-os-v1/scorer/fiora_score.py").write_bytes(b"ok")
             pf_ns["_v19_preflight"](input_root=mock_in)
-            print("[1/2 v19 PREFLIGHT GATE OK]")
+            print("[1/2 v19 CLEAN PREFLIGHT GATE OK]")
 
-        # Test slot-preserving same-formula FIORA rerank + Rank-1 lock + max_shift=3!
-        # C6H6O isomers + C8H10N4O2 caffeine (different formula stays in its slot!)
         cands = [
             "Cn1cnc2c1c(=O)n(C)c(=O)n2C",  # Rank 1 (locked!)
             "Oc1ccccc1",                   # Rank 2 (C6H6O, weak FIORA)
@@ -325,9 +307,7 @@ def run_v19_offline_gate(dreams_cell: str) -> None:
 
 def main() -> None:
     assert REF_531_NB.is_file() and REF_531_META.is_file(), f"Missing 0.531 base at {REF_531_NB}!"
-    bkp_b64 = _extract_kz532_bkp_b64()
-    dreams_cell = build_v18_dreams_union_cell(bkp_b64)
-    run_v19_offline_gate(dreams_cell)
+    run_v19_offline_gate()
 
     nb = json.loads(REF_531_NB.read_text(encoding="utf-8"))
     nb["cells"].insert(1, {
@@ -346,14 +326,6 @@ def main() -> None:
         "metadata": {},
         "outputs": [],
         "source": V18_EXTLIB646K_EXACT_CELL.splitlines(keepends=True),
-    })
-    nb["cells"].append({
-        "cell_type": "code",
-        "execution_count": None,
-        "id": "titan_v19_dreams_union_cell",
-        "metadata": {},
-        "outputs": [],
-        "source": dreams_cell.splitlines(keepends=True),
     })
     nb["cells"].append({
         "cell_type": "code",
@@ -381,14 +353,12 @@ def main() -> None:
         "redaelkrouchni2/casmi26-offline-science-kit",
         "aryanawasthiteykik/casmi26-gnps-community-cc0",
         "navyadevadiga/casmi26-massbank-lib-own",
-        "n10705013/casmi26-align-weights-1011",
-        "n10705013/casmi26-align-train-inputs-1014",
         "ahmedberatozer/casmi26-fiora-os-v1",
     ):
         if ds not in meta["dataset_sources"]:
             meta["dataset_sources"].append(ds)
     (out_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"[TITAN v19 FIORA-054 OK] {out_nb} ({len(nb['cells'])} cells, {out_nb.stat().st_size/1024:.1f} KB, datasets={len(meta['dataset_sources'])})")
+    print(f"[TITAN v19 CLEAN FIORA-054 OK] {out_nb} ({len(nb['cells'])} cells, {out_nb.stat().st_size/1024:.1f} KB, datasets={len(meta['dataset_sources'])})")
 
 
 if __name__ == "__main__":
