@@ -20,9 +20,17 @@ from .intrinsic_chemistry import (
 )
 from .magma_scorer import init_magma_engine, score_mol_magma_asymmetric
 from .neutral_loss import load_neutral_loss_atlas, score_neutral_loss_specificity
-from .smiles_validation import canonicalize_and_key, validate_and_dedup_top25
+from .rank_stability import compute_rank_stability_features, support_gated_rerank
+from .smiles_validation import canonicalize_and_key, tautomer_metric_key, validate_and_dedup_top25
 from .spectral_coverage import compute_asymmetric_coverage
-from .spectrum_prep import greedy_modified_cosine, preprocess_ms2_peaks
+from .spectrum_prep import (
+    greedy_modified_cosine,
+    merge_multi_ce_spectra,
+    preprocess_ms2_peaks,
+    spectral_entropy,
+    spectral_entropy_similarity,
+)
+from .subformula_feasibility import score_subformula_feasibility
 from .tanimoto_consensus import calibrate_intra_query, compute_intra_query_features, tanimoto_consensus_rerank
 from .transductive_network import build_test_molecular_network, propagate_network_consensus
 
@@ -34,6 +42,7 @@ __all__ = [
     "coconut_lotus_membership",
     "compute_asymmetric_coverage",
     "compute_intra_query_features",
+    "compute_rank_stability_features",
     "ertl_np_and_sa",
     "formula_exact_mass",
     "formula_rdbe_and_np_elem",
@@ -43,6 +52,7 @@ __all__ = [
     "load_adduct_catalogue",
     "load_coconut_lotus_lookup",
     "load_neutral_loss_atlas",
+    "merge_multi_ce_spectra",
     "neutral_mass_from_adduct",
     "normalize_adduct_name",
     "precursor_mz_from_neutral",
@@ -55,6 +65,11 @@ __all__ = [
     "score_contrastive_isomers",
     "score_mol_magma_asymmetric",
     "score_neutral_loss_specificity",
+    "score_subformula_feasibility",
+    "spectral_entropy",
+    "spectral_entropy_similarity",
+    "support_gated_rerank",
     "tanimoto_consensus_rerank",
+    "tautomer_metric_key",
     "validate_and_dedup_top25",
 ]

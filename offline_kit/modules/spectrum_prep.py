@@ -108,3 +108,102 @@ def greedy_modified_cosine(
             score += prod
             n_match += 1
     return float(min(1.0, score)), n_match
+
+
+def spectral_entropy(intensities: np.ndarray) -> float:
+    """Compute Shannon spectral entropy (Li et al., Nat. Methods 2021)."""
+    it = np.asarray(intensities, dtype=np.float64)
+    it = it[it > 0.0]
+    if len(it) <= 1:
+        return 0.0
+    p = it / float(np.sum(it))
+    return float(-np.sum(p * np.log(np.clip(p, 1e-12, 1.0))))
+
+
+def spectral_entropy_similarity(
+    qm: np.ndarray,
+    qit: np.ndarray,
+    rm: np.ndarray,
+    rit: np.ndarray,
+    tol_da: float = 0.02,
+    mass_shift: float = 0.0,
+) -> float:
+    """Unweighted/modified spectral entropy similarity in [0, 1]."""
+    if len(qm) == 0 or len(rm) == 0:
+        return 0.0
+    sq = np.sum(qit)
+    sr = np.sum(rit)
+    if sq <= 1e-12 or sr <= 1e-12:
+        return 0.0
+    pq = np.asarray(qit, dtype=np.float64) / sq
+    pr = np.asarray(rit, dtype=np.float64) / sr
+
+    pairs = []
+    shifts = [0.0] if abs(mass_shift) < 1e-4 else [0.0, float(mass_shift)]
+    for sh in shifts:
+        for i in range(len(qm)):
+            target = qm[i] - sh
+            lo = int(np.searchsorted(rm, target - tol_da, side="left"))
+            hi = int(np.searchsorted(rm, target + tol_da, side="right"))
+            for j in range(lo, hi):
+                pairs.append((float(pq[i] + pr[j]), i, j))
+    if not pairs:
+        return 0.0
+    pairs.sort(key=lambda x: -x[0])
+    used_q, used_r = set(), set()
+    s_mix = 0.0
+    for _, i, j in pairs:
+        if i not in used_q and j not in used_r:
+            used_q.add(i)
+            used_r.add(j)
+            pm = 0.5 * (pq[i] + pr[j])
+            s_mix -= pm * float(np.log(max(pm, 1e-12)))
+    for i in range(len(pq)):
+        if i not in used_q:
+            pm = 0.5 * pq[i]
+            s_mix -= pm * float(np.log(max(pm, 1e-12)))
+    for j in range(len(pr)):
+        if j not in used_r:
+            pm = 0.5 * pr[j]
+            s_mix -= pm * float(np.log(max(pm, 1e-12)))
+    sq_ent = spectral_entropy(pq)
+    sr_ent = spectral_entropy(pr)
+    sim = 1.0 - (2.0 * s_mix - sq_ent - sr_ent) / float(np.log(4.0))
+    return float(np.clip(sim, 0.0, 1.0))
+
+
+def merge_multi_ce_spectra(
+    spectra: list[tuple[np.ndarray, np.ndarray]],
+    precursor_mz: float,
+    merge_tol_da: float = 0.015,
+    max_peaks: int = 48,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Merge up to 6 collision-energy spectra with cross-CE reproducibility boost."""
+    if not spectra:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    bins: list[list[float]] = []  # [mean_mz, sum_it, count]
+    for mzs, its in spectra[:6]:
+        pm, pi = preprocess_ms2_peaks(mzs, its, precursor_mz, max_peaks=max_peaks)
+        for m, it in zip(pm, pi):
+            placed = False
+            for b in bins:
+                if abs(b[0] - m) <= merge_tol_da:
+                    b[0] = (b[0] * b[2] + m) / (b[2] + 1.0)
+                    b[1] += float(it)
+                    b[2] += 1.0
+                    placed = True
+                    break
+            if not placed:
+                bins.append([float(m), float(it), 1.0])
+    if not bins:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    # Reproducibility boost for peaks observed across multiple collision energies
+    m_arr = np.array([b[0] for b in bins], dtype=np.float64)
+    i_arr = np.array([b[1] * (1.0 + 0.15 * (b[2] - 1.0)) for b in bins], dtype=np.float64)
+    if len(m_arr) > max_peaks:
+        keep = np.argsort(-i_arr)[:max_peaks]
+        m_arr, i_arr = m_arr[keep], i_arr[keep]
+    ord_m = np.argsort(m_arr)
+    m_arr, i_arr = m_arr[ord_m], i_arr[ord_m]
+    i_arr /= max(float(np.max(i_arr)), 1e-12)
+    return m_arr, i_arr
