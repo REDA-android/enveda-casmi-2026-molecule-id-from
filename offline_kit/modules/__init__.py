@@ -26,7 +26,11 @@ from .intrinsic_chemistry import (
 )
 from .magma_scorer import init_magma_engine, score_mol_magma_asymmetric
 from .neutral_loss import load_neutral_loss_atlas, score_neutral_loss_specificity
-from .rank_stability import compute_rank_stability_features, support_gated_rerank
+from .rank_stability import (
+    compute_family_rank_product,
+    compute_rank_stability_features,
+    support_gated_rerank,
+)
 from .smiles_validation import canonicalize_and_key, tautomer_metric_key, validate_and_dedup_top25
 from .spectral_coverage import compute_asymmetric_coverage
 from .spectrum_prep import (
@@ -55,6 +59,7 @@ __all__ = [
     "canonicalize_and_key",
     "coconut_lotus_membership",
     "compute_asymmetric_coverage",
+    "compute_family_rank_product",
     "compute_formula_posterior",
     "compute_intra_query_features",
     "compute_isotope_m2_match",

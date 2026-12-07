@@ -581,7 +581,7 @@ def synthesize_class3_mass_feasible_candidates(
     if m_target is not None and m_target > 0.0:
         dm_tol = max(0.025, float(m_target) * float(ppm_tol) * 2.0e-6)
         rxns = _compiled_class3_reactions()
-        for ana_s in list(analogue_smiles)[:8]:
+        for ana_s in list(analogue_smiles)[:12]:
             mol_a = Chem.MolFromSmiles(str(ana_s or ""))
             if mol_a is None:
                 continue
@@ -601,13 +601,23 @@ def synthesize_class3_mass_feasible_candidates(
                 except Exception:
                     continue
 
-        for seed_s in list(seed_smiles)[:5]:
+        gems_used = 0
+        seen_seed_tk: set[str] = set()
+        seed_mass_tol = max(0.05, m_target * max(float(ppm_tol), 25.0) * 1e-6)
+        for seed_s in list(seed_smiles):
             mol_s = Chem.MolFromSmiles(str(seed_s or ""))
             if mol_s is None:
                 continue
+            tk_s = tautomer_metric_key(mol_s) or str(seed_s)
+            if tk_s in seen_seed_tk:
+                continue
+            seen_seed_tk.add(tk_s)
             m_s = float(rdMolDescriptors.CalcExactMolWt(mol_s))
-            if abs(m_s - m_target) <= max(0.05, m_target * max(float(ppm_tol), 25.0) * 1e-6):
+            if abs(m_s - m_target) <= seed_mass_tol:
                 raw_pool.extend(_generate_gems_regioisomers(mol_s, max_out=16))
+                gems_used += 1
+                if gems_used >= 6:
+                    break
 
     max_unexp = 0.75
     if np.isfinite(r1_unexplained_major) and float(r1_unexplained_major) < 1.0:

@@ -49,6 +49,9 @@ _CONTRASTIVE_MOTIFS: list[tuple[str, str, tuple[float, ...], float, bool]] = [
     ("catechol_B_ring_RDA", "c1cc([OX2H1])c([OX2H1])cc1[CX3,CX4]", (), 1.4, False),
     ("acyl_glycine", "[CX3](=O)[NX3H1][CH2][CX3](=O)[OX2H1,OX1-]", (75.032028,), 1.7, True),
     ("taurine_conjugate", "[NX3H1][CH2][CH2][SX4](=O)(=O)[OX2H1,OX1-]", (125.014665,), 1.8, True),
+    ("ethyl_ester", "[CX3](=O)[OX2][CH2][CH3]", (28.031300, 46.041865), 1.3, False),
+    ("n_oxide", "[#7+][OX1-]", (15.994915, 17.002740), 1.6, False),
+    ("n_acetylhexosamine", "[OX2]([#6])[CX4]1[OX2][CX4]([CX4][OX2H1])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[NX3H1][CX3](=O)[CH3]", (203.079373, 221.089937), 2.0, True),
 ]
 
 # Companion diagnostic low-m/z product ions (positively or negatively charged exact m/z):
@@ -72,6 +75,7 @@ _DIAGNOSTIC_FRAG_IONS: dict[str, tuple[float, ...]] = {
     "catechol_B_ring_RDA": (137.023320, 135.008768),
     "acyl_glycine": (76.039305, 74.024753),
     "taurine_conjugate": (124.007388, 79.957363, 106.980840),
+    "n_acetylhexosamine": (204.086650, 138.054955, 126.054955),
 }
 
 

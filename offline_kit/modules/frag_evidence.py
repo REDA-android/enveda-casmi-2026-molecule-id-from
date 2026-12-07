@@ -21,11 +21,15 @@ from .subformula_feasibility import _ELEM_MASS, _H_MASS, _candidate_ion_shifts
 from .smiles_validation import tautomer_metric_key
 
 
-_SECONDARY_LOSSES: tuple[tuple[str, int, float], ...] = (
-    ("O", 1, 18.010565),   # -H2O
-    ("O", 1, 27.994915),   # -CO
-    ("O", 2, 43.989829),   # -CO2
-    ("N", 1, 17.026549),   # -NH3
+_SECONDARY_LOSSES: tuple[tuple[tuple[tuple[str, int], ...], float], ...] = (
+    ((("O", 1),), 18.010565),           # -H2O
+    ((("O", 1),), 27.994915),           # -CO
+    ((("O", 2),), 43.989829),           # -CO2
+    ((("N", 1),), 17.026549),           # -NH3
+    ((("F", 1),), 20.006228),           # -HF
+    ((("Cl", 1),), 35.976678),          # -HCl
+    ((("S", 1), ("O", 3)), 79.956815),  # -SO3 (sulfate / sulfonate)
+    ((("P", 1), ("O", 4)), 97.976896),  # -H3PO4 (phosphate)
 )
 
 
@@ -33,7 +37,7 @@ _SECONDARY_LOSSES: tuple[tuple[str, int, float], ...] = (
 def _enumerate_bond_cleavage_masses(
     smiles_or_key: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[tuple[float, float], ...]] | None:
-    """Enumerate sorted unique neutral masses for (<=1 cut, lvl1-NL, 2 cuts) + complementary 1-cut pairs."""
+    """Enumerate sorted unique neutral masses for (<=1 cut, lvl1-NL, 2 cuts) + complementary 1-cut/RDA pairs."""
     mol = Chem.MolFromSmiles(smiles_or_key)
     if mol is None or mol.GetNumAtoms() == 0 or mol.GetNumAtoms() > 70:
         return None
@@ -93,7 +97,11 @@ def _enumerate_bond_cleavage_masses(
         acyc_sides.append((seen_mask, mass_u))
 
     # 1b. Atom-gated secondary small-neutral losses from intact / 1-bond cleavage fragments
-    active_losses = [loss_m for el, min_c, loss_m in _SECONDARY_LOSSES if elem_counts.get(el, 0) >= min_c]
+    active_losses = [
+        loss_m
+        for reqs, loss_m in _SECONDARY_LOSSES
+        if all(elem_counts.get(el, 0) >= min_c for el, min_c in reqs)
+    ]
     lvl15_masses: list[float] = []
     if active_losses:
         for bm in set(round(x, 6) for x in lvl1_masses):
@@ -120,7 +128,7 @@ def _enumerate_bond_cleavage_masses(
                 if 12.0 <= pm < total_mass - 1.0:
                     lvl2_masses.append(pm)
 
-    # 3. 2-bond intra-ring cleavages (Retro-Diels-Alder, sugar/lactone/heterocycle ring cuts!)
+    # 3. 2-bond intra-ring cleavages (Retro-Diels-Alder, sugar/lactone/heterocycle ring cuts + RDA complementary pairs!)
     ring_info = mol.GetRingInfo()
     ring_bond_groups = [tuple(rb) for rb in ring_info.BondRings() if 4 <= len(rb) <= 8]
     seen_ring_pairs: set[tuple[int, int]] = set()
@@ -155,6 +163,8 @@ def _enumerate_bond_cleavage_masses(
                     rem_r = total_mass - mass_r
                     if rem_r >= 12.0:
                         lvl2_masses.append(rem_r)
+                    if 18.0 <= mass_r < total_mass - 18.0 and 18.0 <= rem_r < total_mass - 18.0:
+                        comp_pairs.append((round(mass_r, 6), round(rem_r, 6)))
 
     a1 = np.unique(np.round(np.asarray(lvl1_masses, dtype=np.float64), 6))
     a1.sort()
@@ -165,7 +175,7 @@ def _enumerate_bond_cleavage_masses(
         a2.sort()
     else:
         a2 = np.empty(0, dtype=np.float64)
-    uniq_pairs = tuple(sorted(set(comp_pairs)))[:64]
+    uniq_pairs = tuple(sorted(set(comp_pairs)))[:96]
     return a1, a15, a2, uniq_pairs
 
 
@@ -286,6 +296,7 @@ def score_bond_cleavage_evidence(
                 target = float(mz_v) + off
                 if _nearest_hit(a2, target, tol):
                     hit_w = float(w2)
+                    matched_targets.append((target, tol))
                     break
         if hit_w > 0.0:
             cred_it += float(it_v) * hit_w

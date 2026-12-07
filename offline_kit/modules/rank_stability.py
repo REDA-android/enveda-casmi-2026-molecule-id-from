@@ -133,6 +133,45 @@ def compute_rank_stability_features(score_matrix: np.ndarray) -> dict[str, np.nd
     }
 
 
+def compute_family_rank_product(family_scores: Sequence[np.ndarray]) -> np.ndarray:
+    """Compute z-scored geometric log-rank-product consensus across orthogonal model families.
+
+    Implements the multi-family rank-product aggregation (`mean_f(-log(rank_f))`) so that
+    correlated features inside one family never drown out independent evidence families.
+    """
+    if not family_scores:
+        return np.zeros(0, dtype=np.float64)
+    n_cands = len(family_scores[0])
+    if n_cands <= 1:
+        return np.zeros(n_cands, dtype=np.float64)
+
+    log_ranks: list[np.ndarray] = []
+    for raw in family_scores:
+        col = np.asarray(raw, dtype=np.float64)
+        if len(col) != n_cands:
+            continue
+        fin = np.isfinite(col)
+        if int(np.sum(fin)) < 2:
+            continue
+        col_f = col[fin]
+        if float(np.ptp(col_f)) <= 1e-8:
+            continue
+        if not np.all(fin):
+            col = col.copy()
+            col[~fin] = float(np.min(col_f)) - 1.0
+        rk, _ = _tie_aware_ranks_and_counts(col)
+        log_ranks.append(-np.log(np.maximum(1.0, rk)))
+
+    if not log_ranks:
+        return np.zeros(n_cands, dtype=np.float64)
+
+    rp_raw = np.mean(np.column_stack(log_ranks), axis=1)
+    sd = float(np.std(rp_raw))
+    if sd <= 1e-8 or not np.isfinite(sd):
+        return np.zeros(n_cands, dtype=np.float64)
+    return np.nan_to_num(np.clip((rp_raw - float(np.mean(rp_raw))) / sd, -4.0, 4.0), nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def support_gated_rerank(
     top25: Sequence[str],
     combined_deltas: np.ndarray,

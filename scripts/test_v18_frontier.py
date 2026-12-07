@@ -152,7 +152,7 @@ def main() -> None:
             assert req_ds in kmeta["dataset_sources"], f"Missing dataset {req_ds}"
 
         cell_40_src = "".join(nb["cells"][-4]["source"])
-        assert "_v18_mount_offline_kit()" in cell_40_src and "grp.head(4)" in cell_40_src and "_add_occ" in cell_40_src and "top_k_analogues=12" in cell_40_src
+        assert "_v18_mount_offline_kit()" in cell_40_src and "grp.head(4)" in cell_40_src and "_add_occ" in cell_40_src and "top_k_analogues=12" in cell_40_src and ")[:12]" in cell_40_src
 
         cell_a_src = "".join(nb["cells"][-3]["source"])
         assert "DREAMS_UNION_LIB_LOCK = 0.90" in cell_a_src and "c_idx - 2000" in cell_a_src
@@ -183,11 +183,12 @@ def main() -> None:
         assert a_max[0] > a_max[1] and a_cons[0] > a_cons[1] and np.all(np.isfinite(a_cons))
         print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 + N12 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
 
-        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + v18_frontier_weights (56f, 0-pop, ertl_np_z>=0, 0 NaNs)
+        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + v18_frontier_weights (57f, 0-pop, ertl_np_z>=0, 0 NaNs)
         v18_cfg = load_v18_frontier_weights()
-        assert len(v18_cfg["feature_names"]) == 56 and v18_cfg["zero_popularity_verified"] is True
+        assert len(v18_cfg["feature_names"]) == 57 and v18_cfg["zero_popularity_verified"] is True
+        assert "family_rank_prod_z" in v18_cfg["feature_names"]
         for wk_chk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
-            assert len(v18_cfg[wk_chk]) == 56
+            assert len(v18_cfg[wk_chk]) == 57
         import json as _tjson
         import tempfile as _ttmp
         from pathlib import Path as _TPath
@@ -196,6 +197,7 @@ def main() -> None:
         import torch as _ttorch
         import torch.nn as _tnn
         from offline_kit.modules import (
+            compute_family_rank_product as _t_fam_rp,
             compute_isotope_m2_match as _t_m2_match,
             compute_multi_adduct_ppm_gauss as _t_ma_gauss,
             deisotope_ms2_peaks as _t_deiso,
@@ -208,6 +210,14 @@ def main() -> None:
         from offline_kit.modules.denovo_class3 import _compiled_class3_reactions as _t_rxns
         from offline_kit.modules.subformula_feasibility import _candidate_ion_shifts as _t_shifts
         from offline_kit.modules.ultrams_uhead import UltraMSUHeadScorer as _TUHead, score_multi_adduct_ultrams as _t_multi_u
+
+        # Check orthogonal family rank-product consensus
+        frp = _t_fam_rp([
+            _tnp.array([0.1, 0.9, 0.5, 0.2]),
+            _tnp.array([0.2, 0.8, 0.4, 0.1]),
+            _tnp.array([0.3, 0.7, 0.6, 0.0]),
+        ])
+        assert frp.shape == (4,) and _tnp.all(_tnp.isfinite(frp)) and float(frp[1]) > float(frp[2]) > float(frp[0])
 
         # Check all >=51 Class-3 biochemical & NP transforms compile cleanly
         rxns_c3 = _t_rxns()
@@ -232,10 +242,10 @@ def main() -> None:
         # Secondary neutral loss (-H2O from OH-containing 1-bond fragment 123.0441 -> 105.0335, and -CO2 check)
         fe_sal = _t_evid("O=C(O)c1ccccc1O", 139.0390, _tnp.array([121.0284, 93.0335]), _tnp.array([1.0, 0.6]), ion_mode=1, adduct="[M+H]+")
         assert fe_sal["frag_ev_cov"] >= 0.5 and fe_sal["frag_ev_comp_cov"] > 0.0
-        # Naringenin (5,7-diOH flavanone, M=272.0685) -> RDA [1,3A]+ m/z 153.0182 and [1,3B]+ m/z 119.0491 vs positional isomer without B-ring mono-OH
+        # Naringenin (5,7-diOH flavanone, M=272.0685) -> RDA [1,3A]+ m/z 153.0182 and [1,3B]+ m/z 119.0491 + complementary pair!
         fe_nar = _t_evid("O=C1CC(c2ccc(O)cc2)Oc2cc(O)cc(O)c12", 273.0757, _tnp.array([153.0182, 119.0491]), _tnp.array([1.0, 0.7]), ion_mode=1, adduct="[M+H]+")
-        assert fe_nar["frag_ev_top5_hit"] == 1.0 and fe_nar["frag_ev_unexp_major"] == 0.0 and fe_nar["frag_ev_cov"] >= 0.59
-        # C-glycoside (isovitexin) vs O-glycoside (cosmosiin) cross-ring cleavages (-120.0423 / -90.0317)
+        assert fe_nar["frag_ev_top5_hit"] == 1.0 and fe_nar["frag_ev_unexp_major"] == 0.0 and fe_nar["frag_ev_cov"] >= 0.59 and fe_nar["frag_ev_comp_pair"] > 0.0
+        # C-glycoside (isovitexin) vs O-glycoside (cosmosiin) cross-ring cleavages (-120.0423 / -90.0317) + N-oxide (-15.9949)
         cis_cg = _t_cis(
             [
                 "O=c1cc(-c2ccc(O)cc2)oc2cc(O)c(C3OC(CO)C(O)C(O)C3O)c(O)c12",
@@ -247,6 +257,8 @@ def main() -> None:
             timstof_ppm_corr=0.0,
         )
         assert cis_cg[0] > cis_cg[1]
+        cis_nox = _t_cis(["Cc1cccc[n+]1[O-]", "Cc1ccc(O)nc1"], 110.0600, _tnp.array([94.0651]), _tnp.array([1.0]), timstof_ppm_corr=0.0)
+        assert cis_nox[0] > cis_nox[1]
 
         # Deisotoping + Cl/Br M+2 isotope signature + adduct chemical prior
         dmz, dmi = _t_deiso(_tnp.array([105.0335, 106.0368, 123.0441]), _tnp.array([1.0, 0.08, 0.5]))
@@ -433,7 +445,7 @@ def main() -> None:
             assert np.all(np.isfinite(raw_d)) and np.all(np.isfinite(z_d)) and np.all(np.isfinite(raw_j)) and np.all(np.isfinite(z_j)) and np.all(np.isfinite(raw_n)) and np.all(np.isfinite(z_n))
             deltas_b = score_v18_frontier_features({"ultrams_uhead_z": z_d, "ultrams_uhead_raw": raw_d}, regime="sparse", weights_cfg=v18_cfg)
             assert np.all(np.isfinite(deltas_b))
-            print(f"[6/8 LEVER B ULTRAMS CPU FP32 (56f + NestedBN + 4263 + tims_w) OK] dual={sc_dual.mode}, joint={sc_joint.mode}, nest={sc_nest.mode}, 0 NaNs")
+            print(f"[6/8 LEVER B ULTRAMS CPU FP32 (57f + NestedBN + 4263 + tims_w) OK] dual={sc_dual.mode}, joint={sc_joint.mode}, nest={sc_nest.mode}, 0 NaNs")
 
         # [7/8] LEVER C: Trigger gate + <=12 ppm mass filter + biochemical/regioisomer synthesis + rank3+/tail injection
         assert should_trigger_denovo(0.69, 0.51) is True
