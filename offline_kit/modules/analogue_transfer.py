@@ -362,3 +362,60 @@ def score_candidates_by_analogues_n12(
         out_cons[i] = acc_c / w_sum
     return out_max, out_cons
 
+
+def score_candidates_core_tversky(
+    cand_smiles: list[str],
+    analogue_list: list[tuple[float, int, str, str]],
+    fp_cache: dict[str, Any] | None = None,
+    max_analogues: int = 12,
+) -> np.ndarray:
+    """Asymmetric Morgan-2048 Tversky core containment against Top-N modified-cosine analogues."""
+    from rdkit import Chem, DataStructs, RDLogger
+    from rdkit.Chem import rdFingerprintGenerator
+
+    RDLogger.DisableLog("rdApp.*")
+    n = len(cand_smiles)
+    out = np.zeros(n, dtype=np.float64)
+    if n == 0 or not analogue_list:
+        return out
+
+    mgen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    cache = fp_cache if fp_cache is not None else {}
+
+    def _get_fp_and_atoms(sm: str):
+        m = Chem.MolFromSmiles(sm)
+        if m is None:
+            return None, 0
+        fp = cache.get(sm)
+        if fp is None:
+            fp = mgen.GetFingerprint(m)
+            cache[sm] = fp
+        return fp, int(m.GetNumHeavyAtoms())
+
+    ana_fps = []
+    for mod_cos, _, a_smi, _ in list(analogue_list)[: int(max_analogues)]:
+        if float(mod_cos) <= 0.0:
+            continue
+        afp, a_ha = _get_fp_and_atoms(a_smi)
+        if afp is not None:
+            ana_fps.append((float(mod_cos), afp, a_ha))
+    if not ana_fps:
+        return out
+
+    for i, c_smi in enumerate(cand_smiles):
+        cfp, c_ha = _get_fp_and_atoms(c_smi)
+        if cfp is None:
+            continue
+        best_v = 0.0
+        for mod_cos, afp, a_ha in ana_fps:
+            if a_ha <= c_ha:
+                tv = float(DataStructs.TverskySimilarity(afp, cfp, 0.85, 0.15))
+            else:
+                tv = float(DataStructs.TverskySimilarity(cfp, afp, 0.85, 0.15))
+            v = mod_cos * tv
+            if v > best_v:
+                best_v = v
+        out[i] = best_v
+    return out
+
+

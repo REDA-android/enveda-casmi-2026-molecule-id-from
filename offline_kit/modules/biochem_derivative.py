@@ -19,7 +19,7 @@ from typing import Any
 
 import numpy as np
 
-# 24 canonical biochemical transformations: (name, delta_atoms, exact_mass_da, diagnostic_smarts_for_gain)
+# 38 canonical biochemical transformations: (name, delta_atoms, exact_mass_da, diagnostic_smarts_for_gain)
 _BIOCHEM_TRANSFORMS: list[tuple[str, dict[str, int], float, str | None]] = [
     ("methylation_CH2", {"C": 1, "H": 2}, 14.015650, "[CH3][#6,#7,#8]"),
     ("hydroxylation_O", {"O": 1}, 15.994915, "[OX2H1]"),
@@ -45,6 +45,20 @@ _BIOCHEM_TRANSFORMS: list[tuple[str, dict[str, int], float, str | None]] = [
     ("ammoniation_NH3", {"N": 1, "H": 3}, 17.026549, "[NX3;H2,H1]"),
     ("dioxidation_O2", {"O": 2}, 31.989829, "[OX2H1]"),
     ("glycolylation_C2H2O2", {"C": 2, "H": 2, "O": 2}, 58.005479, "[CX3](=O)[CH2][OX2H1]"),
+    ("galloylation_C7H4O4", {"C": 7, "H": 4, "O": 4}, 152.010959, "Oc1cc(C(=O)[OX2])cc(O)c1O"),
+    ("sinapoylation_C11H10O4", {"C": 11, "H": 10, "O": 4}, 206.057909, "COc1cc(C=CC(=O)[OX2])cc(OC)c1[OX2H1]"),
+    ("benzoylation_C7H4O", {"C": 7, "H": 4, "O": 1}, 104.026215, "c1ccccc1C(=O)[OX2]"),
+    ("rutinosylation_C12H20O9", {"C": 12, "H": 20, "O": 9}, 308.110732, "[CX4]1[OX2][CX4]([CH2][OX2][CX4]2[OX2][CX4]([CH3])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]2[OX2H1])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[OX2]"),
+    ("succinylation_C4H4O3", {"C": 4, "H": 4, "O": 3}, 100.016044, "[OX2][CX3](=O)[CH2][CH2][CX3](=O)[OX2H1,OX1-]"),
+    ("tigloylation_C5H6O", {"C": 5, "H": 6, "O": 1}, 82.041865, "[CH3][CH]=[C]([CH3])[CX3](=O)[OX2]"),
+    ("isovalerylation_C5H8O", {"C": 5, "H": 8, "O": 1}, 84.057515, "[OX2][CX3](=O)[CH2][CH]([CH3])[CH3]"),
+    ("hydroxyl_sulfation_SO4", {"S": 1, "O": 4}, 95.951730, "[OX2][SX4](=O)(=O)[OX2H1,OX1-]"),
+    ("hydroxyl_glucuronidation_C6H8O7", {"C": 6, "H": 8, "O": 7}, 192.027003, "[CX4]1[OX2][CX4]([CX3](=O)[OX2H1,OX1-])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[OX2]"),
+    ("hydroxyl_glucosylation_C6H10O6", {"C": 6, "H": 10, "O": 6}, 178.047738, "[CX4]1[OX2][CX4]([CX4][OX2H1])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[OX2]"),
+    ("chlorination_Cl_minus_H", {"Cl": 1, "H": -1}, 33.961028, "[c,C][Cl]"),
+    ("catechol_methylenation_C", {"C": 1}, 12.000000, "[c]1:[c]-[OX2]-[CH2]-[OX2]-1"),
+    ("n_acetylhexosamine_C8H13NO5", {"C": 8, "H": 13, "N": 1, "O": 5}, 203.079373, "[CX4]1[OX2][CX4]([CX4][OX2H1])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[NX3H1][CX3](=O)[CH3]"),
+    ("taurine_conjugation_C2H5NO2S", {"C": 2, "H": 5, "N": 1, "O": 2, "S": 1}, 107.004099, "[NX3H1][CH2][CH2][SX4](=O)(=O)[OX2H1,OX1-]"),
 ]
 
 

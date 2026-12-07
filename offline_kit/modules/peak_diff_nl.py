@@ -20,6 +20,12 @@ _P2P_DIFF_RULES: list[tuple[str, float, str, float]] = [
     ("glucuronide", 176.03209, "[#6]1[#6]([OX2H])[#6]([OX2H])[#6]([OX2H])[#6]([CX3](=O)[OX2H])[OX2]1", 1.6),
     ("deoxyhexose", 146.05791, "[#6]1[#6]([OX2H])[#6]([OX2H])[#6]([OX2H])[#6]([CH3])[OX2]1", 1.4),
     ("pentose", 132.04226, "[#6]1[#6]([OX2H])[#6]([OX2H])[#6]([OX2H])[#6][OX2]1", 1.3),
+    ("HexNAc", 203.07937, "[#6]1[#6]([NX3H1][CX3](=O)[CH3])[#6]([OX2H])[#6]([OX2H])[#6]([#6][OX2H])[OX2]1", 1.4),
+    ("galloyl", 152.01096, "Oc1cc(C(=O)[OX2])cc(O)c1O", 1.5),
+    ("caffeoyl", 162.03169, "Oc1ccc(/C=C/C(=O)[OX2])cc1O", 1.4),
+    ("coumaroyl", 146.03678, "Oc1ccc(/C=C/C(=O)[OX2])cc1", 1.3),
+    ("feruloyl", 176.04734, "COc1cc(/C=C/C(=O)[OX2])ccc1O", 1.3),
+    ("malonyl", 86.00039, "[OX2][CX3](=O)[CH2][CX3](=O)[OX2H1,OX1-]", 1.4),
     ("SO3", 79.95682, "[#16X4](=[OX1])(=[OX1])[OX2]", 1.6),
     ("HPO3", 79.96633, "[#15X4](=[OX1])([OX2])[OX2]", 1.6),
     ("C2H2O", 42.01056, "[CH3][CX3](=O)[#7,#8]", 1.1),
@@ -28,6 +34,8 @@ _P2P_DIFF_RULES: list[tuple[str, float, str, float]] = [
     ("CO", 27.99491, "[#6]=[OX1]", 0.7),
     ("H2O", 18.01056, "[OX2H]", 0.6),
     ("NH3", 17.02655, "[NX3;H2,H1;!$(NC=O)]", 1.0),
+    ("HF", 20.00623, "[#6][F]", 1.2),
+    ("CH3_rad", 15.02348, "[OX2,NX3][CH3]", 0.8),
     ("CH2", 14.01565, "[CH2,CH3]", 0.4),
     ("H2", 2.01565, "[#6H2,#6H3]", 0.3),
 ]
@@ -53,7 +61,7 @@ def extract_p2p_nl_obs(
     for i in range(k):
         for j in range(i + 1, k):
             diff = abs(m[i] - m[j])
-            if diff < 1.5 or diff > 180.0:
+            if diff < 1.5 or diff > 210.0:
                 continue
             pair_w = float(np.sqrt(it[i] * it[j]))
             for name, dm, _, _ in _COMPILED_P2P:

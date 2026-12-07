@@ -12,6 +12,7 @@ from .analogue_transfer import (
     scan_extlib_exact_and_analogues,
     score_candidates_by_analogues,
     score_candidates_by_analogues_n12,
+    score_candidates_core_tversky,
 )
 from .biochem_derivative import score_candidates_by_biochem_derivatives
 from .contrastive_isomer_judge import score_contrastive_isomers
@@ -91,6 +92,7 @@ __all__ = [
     "score_candidate_intrinsic",
     "score_candidates_by_analogues",
     "score_candidates_by_analogues_n12",
+    "score_candidates_core_tversky",
     "score_candidates_by_biochem_derivatives",
     "score_contrastive_isomers",
     "score_mol_magma_asymmetric",

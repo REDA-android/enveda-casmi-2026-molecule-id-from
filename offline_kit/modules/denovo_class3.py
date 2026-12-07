@@ -592,7 +592,7 @@ def synthesize_class3_mass_feasible_candidates(
                     continue
                 try:
                     prods = rxn.RunReactants((mol_a,))
-                    for pt in prods[:6]:
+                    for pt in prods[:12]:
                         pm = pt[0]
                         Chem.SanitizeMol(pm)
                         ps = Chem.MolToSmiles(pm, isomericSmiles=True, canonical=True)

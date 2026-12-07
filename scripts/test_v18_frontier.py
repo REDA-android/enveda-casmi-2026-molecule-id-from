@@ -193,13 +193,23 @@ def main() -> None:
         assert a_max[0] > a_max[1] and a_cons[0] > a_cons[1] and np.all(np.isfinite(a_cons))
         print(f"[5/8 LEVER A DREAMS-725K UNION + CELL40 + N12 OK] K=8,KC=5,W=0.6 | tautomer_unique={len(res_a)}")
 
-        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + FIORA + p2p_nl + v18_frontier_weights (61f, 0-pop, ertl_np_z>=0, 0 NaNs)
+        # [6/8] LEVER B: UltraMS U-head CPU fp32 (BatchNorm + Morgan+MACCS + tims_w=3.0) + FIORA + p2p_nl + v18_frontier_weights (65f, 0-pop, ertl_np_z>=0, 0 NaNs)
         v18_cfg = load_v18_frontier_weights()
-        assert len(v18_cfg["feature_names"]) == 61 and v18_cfg["zero_popularity_verified"] is True
-        for req_f61 in ("family_rank_prod_z", "fiora_cos_z", "fiora_raw", "p2p_nl_z", "p2p_nl_raw"):
-            assert req_f61 in v18_cfg["feature_names"], f"Missing {req_f61}"
+        assert len(v18_cfg["feature_names"]) == 65 and v18_cfg["zero_popularity_verified"] is True
+        for req_f65 in (
+            "family_rank_prod_z",
+            "fiora_cos_z",
+            "fiora_raw",
+            "p2p_nl_z",
+            "p2p_nl_raw",
+            "frag_ev_spec_z",
+            "core_tversky_z",
+            "neural_cos_fp_z",
+            "neg_neural_std_z",
+        ):
+            assert req_f65 in v18_cfg["feature_names"], f"Missing {req_f65}"
         for wk_chk in ("weights_global", "weights_regime_sparse", "weights_regime_rich_pos", "weights_regime_rich_neg"):
-            assert len(v18_cfg[wk_chk]) == 61
+            assert len(v18_cfg[wk_chk]) == 65
         import json as _tjson
         import tempfile as _ttmp
         from pathlib import Path as _TPath
@@ -216,6 +226,8 @@ def main() -> None:
             extract_p2p_nl_obs as _t_p2p_obs,
             score_adduct_chemical_prior as _t_add_prior,
             score_bond_cleavage_evidence as _t_evid,
+            score_candidates_by_biochem_derivatives as _t_bio_deriv,
+            score_candidates_core_tversky as _t_core_tv,
             score_contrastive_isomers as _t_cis,
             score_p2p_nl_diffs as _t_p2p_score,
             score_subformula_feasibility as _t_subf,
@@ -224,10 +236,23 @@ def main() -> None:
         from offline_kit.modules.subformula_feasibility import _candidate_ion_shifts as _t_shifts
         from offline_kit.modules.ultrams_uhead import UltraMSUHeadScorer as _TUHead, score_multi_adduct_ultrams as _t_multi_u
 
-        # Check Phase 2 peak_diff_nl (hexose 162.0528 + SO3 79.9568)
-        p2p_h = _t_p2p_obs(_tnp.array([449.108, 287.055, 207.098]), _tnp.array([0.8, 1.0, 0.7]))
-        assert "hexose" in p2p_h and "SO3" in p2p_h, f"Expected hexose + SO3 p2p diffs: {p2p_h}"
+        # Check Phase 2 peak_diff_nl (hexose 162.0528 + SO3 79.9568 + galloyl 152.0110)
+        p2p_h = _t_p2p_obs(_tnp.array([449.108, 287.055, 207.098, 439.066]), _tnp.array([0.8, 1.0, 0.7, 0.6]))
+        assert "hexose" in p2p_h and "SO3" in p2p_h and "galloyl" in p2p_h, f"Expected hexose + SO3 + galloyl p2p diffs: {p2p_h}"
         assert _t_p2p_score("O=c1c(O[C@@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)c(-c2ccc(OS(=O)(=O)O)cc2)oc2cc(O)cc(O)c12", p2p_h) > _t_p2p_score("O=c1c(O)c(-c2ccc(O)cc2)oc2cc(O)cc(O)c12", p2p_h)
+
+        # Check Core Tversky containment + expanded biochem galloylation (38 transforms)
+        ctv = _t_core_tv(
+            ["O=c1c(O[C@@H]2O[C@H](CO)[C@@H](O)[C@H](O)[C@H]2O)c(-c2ccc(O)c(O)c2)oc2cc(O)cc(O)c12", "CCCCCCCCCC"],
+            [(0.88, 6, "O=c1c(O)c(-c2ccc(O)c(O)c2)oc2cc(O)cc(O)c12", "REFJWTPEDVJJIY")],
+        )
+        assert ctv[0] > ctv[1] and ctv[0] > 0.5
+        bio_gal = _t_bio_deriv(
+            ["O=C(Oc1ccccc1)c1cc(O)c(O)c(O)c1", "CCCCCCCCCC"],
+            [(0.85, 5, "Oc1ccccc1", "ISWSIDIOOBJBQZ")],
+            query_neutral_mass=246.05282,
+        )
+        assert bio_gal["biochem_hit"][0] == 1.0 and bio_gal["biochem_hit"][1] == 0.0
 
         # Check orthogonal family rank-product consensus
         frp = _t_fam_rp([
@@ -257,6 +282,7 @@ def main() -> None:
         fe_pt = _t_evid("CC(=O)Oc1ccc(C)cc1", 151.0754, _tnp.array([105.0335, 123.0441, 77.0386]), _tnp.array([1.0, 0.45, 0.35]), ion_mode=1, adduct="[M+H]+")
         assert fe_eb["frag_ev_asym"] > fe_pt["frag_ev_asym"] + 0.1
         assert fe_eb["frag_ev_comp_cov"] > fe_pt["frag_ev_comp_cov"]
+        assert fe_eb["frag_ev_spec"] > fe_pt["frag_ev_spec"]
         # Secondary neutral loss (-H2O from OH-containing 1-bond fragment 123.0441 -> 105.0335, and -CO2 check)
         fe_sal = _t_evid("O=C(O)c1ccccc1O", 139.0390, _tnp.array([121.0284, 93.0335]), _tnp.array([1.0, 0.6]), ion_mode=1, adduct="[M+H]+")
         assert fe_sal["frag_ev_cov"] >= 0.5 and fe_sal["frag_ev_comp_cov"] > 0.0
@@ -377,16 +403,18 @@ def main() -> None:
                 "M_EXT": [["M_ISO", 0.85, 1]],
             }))
             _tpd.DataFrame([
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_eb), "neural_score": 0.90},
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "neural_score": 0.25},
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_i3), "neural_score": 0.20},
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_i4), "neural_score": 0.15},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_eb), "neural_score": 0.90, "neural_cos": 0.85, "neural_fp": 0.88, "neural_std": 0.04},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "neural_score": 0.25, "neural_cos": 0.20, "neural_fp": 0.22, "neural_std": 0.18},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_i3), "neural_score": 0.20, "neural_cos": 0.18, "neural_fp": 0.19, "neural_std": 0.21},
             ]).to_parquet(_wk / "neural_candidate_features.parquet", index=False)
+            _tpd.DataFrame([
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_i4), "neural_score": 0.15, "neural_cos": 0.12, "neural_fp": 0.14, "neural_std": 0.25},
+            ]).to_parquet(_wk / "outsider_neural_features.parquet", index=False)
             (_wk / "extlib_1m_analogues.json").write_text(_tjson.dumps({"M_DN": [[0.85, 4, "Oc1ccccc1", 14.01565]]}))
             _tpd.DataFrame([
-                {"molecule_id": "M_EXT", "metric_key": tautomer_metric_key(_c_caf), "main_rank": 1, "engine2_rank": 1, "pubchem_rank": 1},
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "main_rank": 1, "engine2_rank": 2, "pubchem_rank": 2},
-                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_eb), "main_rank": 2, "engine2_rank": 1, "pubchem_rank": 1},
+                {"molecule_id": "M_EXT", "metric_key": tautomer_metric_key(_c_caf), "main_rank": 1, "prefusion_rank": 1, "engine2_rank": 1, "pubchem_rank": 1},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_pt), "main_rank": 1, "prefusion_rank": 2, "engine2_rank": 2, "pubchem_rank": 2},
+                {"molecule_id": "M_ISO", "metric_key": tautomer_metric_key(_c_eb), "main_rank": 2, "prefusion_rank": 1, "engine2_rank": 1, "pubchem_rank": 1},
             ]).to_parquet(_wk / "frozen_candidate_evidence.parquet", index=False)
             _tpd.DataFrame([{"molecule_id": "M_ISO", "new_promote": True}]).to_csv(_wk / "pubchem_promotion_audit.csv", index=False)
 

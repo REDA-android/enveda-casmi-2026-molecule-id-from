@@ -30,6 +30,9 @@ _SECONDARY_LOSSES: tuple[tuple[tuple[tuple[str, int], ...], float], ...] = (
     ((("Cl", 1),), 35.976678),          # -HCl
     ((("S", 1), ("O", 3)), 79.956815),  # -SO3 (sulfate / sulfonate)
     ((("P", 1), ("O", 4)), 97.976896),  # -H3PO4 (phosphate)
+    ((("C", 1), ("O", 1)), 15.023475),  # -CH3 (methoxy / N-methyl radical loss)
+    ((("C", 1), ("O", 1)), 32.026215),  # -CH3OH (methyl ester / methoxy loss)
+    ((("C", 2), ("O", 1)), 42.010565),  # -C2H2O (acetyl ketene loss)
 )
 
 
@@ -166,6 +169,17 @@ def _enumerate_bond_cleavage_masses(
                     if 18.0 <= mass_r < total_mass - 18.0 and 18.0 <= rem_r < total_mass - 18.0:
                         comp_pairs.append((round(mass_r, 6), round(rem_r, 6)))
 
+    # 3b. Common RDA / 2-bond secondary neutral losses (-H2O, -CO, -CH3) on O-containing scaffolds
+    if lvl2_masses and elem_counts.get("O", 0) >= 1:
+        rda_sec = [18.010565, 27.994915]
+        if elem_counts.get("C", 0) >= 2:
+            rda_sec.append(15.023475)
+        for rm in set(round(x, 6) for x in lvl2_masses):
+            for loss_m in rda_sec:
+                cm = rm - loss_m
+                if 24.0 <= cm < total_mass - 1.0:
+                    lvl15_masses.append(cm)
+
     a1 = np.unique(np.round(np.asarray(lvl1_masses, dtype=np.float64), 6))
     a1.sort()
     a15 = np.unique(np.round(np.asarray(lvl15_masses, dtype=np.float64), 6)) if lvl15_masses else np.empty(0, dtype=np.float64)
@@ -179,15 +193,20 @@ def _enumerate_bond_cleavage_masses(
     return a1, a15, a2, uniq_pairs
 
 
-def _nearest_hit(sorted_masses: np.ndarray, target: float, tol: float) -> bool:
+def _nearest_hit_err(sorted_masses: np.ndarray, target: float, tol: float) -> float | None:
     if len(sorted_masses) == 0 or target <= 0.0:
-        return False
+        return None
     pos = int(np.searchsorted(sorted_masses, target - tol, side="left"))
-    if pos < len(sorted_masses) and abs(float(sorted_masses[pos]) - target) <= tol:
-        return True
-    if pos > 0 and abs(float(sorted_masses[pos - 1]) - target) <= tol:
-        return True
-    return False
+    best: float | None = None
+    if pos < len(sorted_masses):
+        d = abs(float(sorted_masses[pos]) - target)
+        if d <= tol:
+            best = d
+    if pos > 0:
+        d = abs(float(sorted_masses[pos - 1]) - target)
+        if d <= tol and (best is None or d < best):
+            best = d
+    return best
 
 
 def score_bond_cleavage_evidence(
@@ -218,6 +237,7 @@ def score_bond_cleavage_evidence(
                 "frag_ev_ent_cov": 0.0,
                 "frag_ev_comp_pair": 0.0,
                 "frag_ev_comp_cov": -0.5,
+                "frag_ev_spec": -0.5,
             }
         canon_smi = Chem.MolToSmiles(mol_tmp, isomericSmiles=False, canonical=True)
 
@@ -238,6 +258,7 @@ def score_bond_cleavage_evidence(
             "frag_ev_ent_cov": 0.0,
             "frag_ev_comp_pair": 0.0,
             "frag_ev_comp_cov": 0.0,
+            "frag_ev_spec": 0.0,
         }
 
     mzs_arr = np.asarray(ms2_mzs, dtype=np.float64)
@@ -256,12 +277,21 @@ def score_bond_cleavage_evidence(
             "frag_ev_ent_cov": 0.0,
             "frag_ev_comp_pair": 0.0,
             "frag_ev_comp_cov": 0.0,
+            "frag_ev_spec": 0.0,
         }
 
     a1, a15, a2, comp_pairs = levels
     base_shifts = _candidate_ion_shifts(ion_mode=int(ion_mode), adduct=adduct)
-    h_shifts = (-2, -1, 0, 1, 2)
-    offsets = sorted({round(sh + dh * _H_MASS, 7) for sh in base_shifts for dh in h_shifts})
+    h_shifts = (0, -1, 1, -2, 2)
+    off_pairs: list[tuple[float, float]] = []
+    seen_off: set[float] = set()
+    for dh in h_shifts:
+        h_w = 1.0 if abs(dh) <= 1 else 0.65
+        for sh in base_shifts:
+            off_v = round(sh + dh * _H_MASS, 7)
+            if off_v not in seen_off:
+                seen_off.add(off_v)
+                off_pairs.append((off_v, h_w))
 
     tot_it = float(np.sum(its_arr)) + 1e-12
     probs = its_arr / tot_it
@@ -271,6 +301,7 @@ def score_bond_cleavage_evidence(
     top5_idx = set(np.argsort(-its_arr)[:5].tolist())
     top5_tot = float(np.sum(its_arr[list(top5_idx)])) + 1e-12
     cred_it = 0.0
+    spec_it = 0.0
     cred_ent = 0.0
     unexp_maj = 0.0
     top5_hit = 0
@@ -278,28 +309,37 @@ def score_bond_cleavage_evidence(
 
     for idx_p, (mz_v, it_v, ew_v) in enumerate(zip(mzs_arr, its_arr, ent_weights)):
         tol = max(float(tol_da), float(mz_v) * float(tol_ppm) * 1e-6)
+        tol5 = max(0.002, float(mz_v) * 5.0 * 1e-6)
         hit_w = 0.0
-        for off in offsets:
+        best_spec = 0.0
+        for off, h_w in off_pairs:
             target = float(mz_v) + off
-            if _nearest_hit(a1, target, tol):
+            err = _nearest_hit_err(a1, target, tol)
+            if err is not None:
                 hit_w = 1.0
+                best_spec = h_w * (1.15 if err <= tol5 else 1.0)
                 matched_targets.append((target, tol))
                 break
-        if hit_w == 0.0 and len(a15) > 0:
-            for off in offsets:
-                target = float(mz_v) + off
-                if _nearest_hit(a15, target, tol):
-                    hit_w = float(w15)
-                    break
         if hit_w == 0.0 and len(a2) > 0:
-            for off in offsets:
+            for off, h_w in off_pairs:
                 target = float(mz_v) + off
-                if _nearest_hit(a2, target, tol):
+                err = _nearest_hit_err(a2, target, tol)
+                if err is not None:
                     hit_w = float(w2)
+                    best_spec = float(w2) * h_w * (1.15 if err <= tol5 else 1.0)
                     matched_targets.append((target, tol))
+                    break
+        if hit_w == 0.0 and len(a15) > 0:
+            for off, h_w in off_pairs:
+                target = float(mz_v) + off
+                err = _nearest_hit_err(a15, target, tol)
+                if err is not None:
+                    hit_w = float(w15)
+                    best_spec = float(w15) * h_w * (1.15 if err <= tol5 else 1.0)
                     break
         if hit_w > 0.0:
             cred_it += float(it_v) * hit_w
+            spec_it += float(it_v) * best_spec
             cred_ent += float(ew_v) * hit_w
             if idx_p in top5_idx:
                 top5_hit += 1
@@ -320,6 +360,8 @@ def score_bond_cleavage_evidence(
     top5_hit_frac = float(top5_hit / max(1, len(top5_idx)))
     asym = float(cov - 1.15 * unexp_frac)
     comp_cov = float(0.55 * ent_cov + 0.45 * comp_pair_score - 0.50 * unexp_frac)
+    comp_pen = 1.0 + 0.12 * float(np.log1p(len(a1) + 0.5 * len(a2)))
+    frag_spec = float((spec_it / tot_it) / comp_pen - 0.85 * unexp_frac)
     return {
         "frag_ev_cov": cov,
         "frag_ev_unexp_major": unexp_frac,
@@ -328,6 +370,7 @@ def score_bond_cleavage_evidence(
         "frag_ev_ent_cov": ent_cov,
         "frag_ev_comp_pair": comp_pair_score,
         "frag_ev_comp_cov": comp_cov,
+        "frag_ev_spec": frag_spec,
     }
 
 
