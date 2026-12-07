@@ -245,8 +245,8 @@ def main() -> None:
     out_nb.write_text(json.dumps(nb, indent=1))
 
     meta = json.loads(V16_META.read_text())
-    meta["id"] = "redaelkrouchni2/casmi26-cv-probe-fold0"
-    meta["title"] = "CASMI26 CV Probe Fold0"
+    meta["id"] = "redaelkrouchni2/casmi26-paired-cv-probe"
+    meta["title"] = "CASMI26 Paired CV Probe"
     meta["code_file"] = out_nb.name
     meta["is_private"] = True
     meta["machine_shape"] = "Gpu"

@@ -1,0 +1,28 @@
+name: CASMI 2026 — 3-Day Automated Sprint to 0.54+
+
+on:
+  schedule:
+    - cron: '0 8 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  offline-cv-and-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install offline scientific deps
+        run: pip install -q numpy pandas pyarrow scipy scikit-learn rdkit lightgbm
+      - name: Run strict offline_kit verification gate (socket.connect blocked)
+        run: python3 scripts/test_offline_kit.py
+      - name: Run realistic NP panel benchmark
+        run: python3 scripts/build_realistic_cv_cache.py
+      - name: Run paired CV ablations (if paired_cv_cache.pkl is present)
+        run: |
+          if [ -f data/cache/paired_cv_cache.pkl ]; then
+            python3 scripts/run_paired_cv_ablations.py
+          else
+            echo "paired_cv_cache.pkl not yet committed; run watch_cv_probe.py after Kaggle probe finishes."
+          fi
