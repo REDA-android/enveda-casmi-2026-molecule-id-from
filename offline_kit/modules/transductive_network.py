@@ -118,6 +118,7 @@ def propagate_network_consensus(
     conf_by_mid: dict[str, float] | None = None,
     rank_weights: tuple[float, ...] = (1.0, 0.55, 0.30),
     fp_cache: dict[str, Any] | None = None,
+    kernel_power: float = 2.0,
 ) -> np.ndarray:
     """Propagate unsupervised structural consensus from molecular-network neighbors to `cand_smiles`."""
     from rdkit import Chem, DataStructs, RDLogger
@@ -141,17 +142,21 @@ def propagate_network_consensus(
         cache[sm] = fp
         return fp
 
-    # Pre-collect neighbor reference (effective_weight, fp) tuples
+    # Pre-collect neighbor reference (effective_weight, fp) tuples using sharpened congener kernel
     nbr_refs = []
-    for nbr_mid, mod_cos, _ in nbr_list:
+    kp = max(1.0, float(kernel_power))
+    for item in nbr_list:
+        nbr_mid = str(item[0])
+        mod_cos = max(0.0, float(item[1]))
         preds = top_preds_by_mid.get(nbr_mid, [])
         if not preds:
             continue
         w_conf = float(conf_by_mid.get(nbr_mid, 0.70)) if conf_by_mid is not None else 0.70
+        w_cos = mod_cos ** kp
         for rk_i, sm_n in enumerate(preds[: len(rank_weights)]):
             nfp = _get_fp(sm_n)
             if nfp is not None:
-                nbr_refs.append((w_conf * float(mod_cos) * float(rank_weights[rk_i]), nfp))
+                nbr_refs.append((w_conf * w_cos * float(rank_weights[rk_i]), nfp))
     if not nbr_refs:
         return out
 
@@ -159,10 +164,19 @@ def propagate_network_consensus(
         cfp = _get_fp(c_smi)
         if cfp is None:
             continue
-        best_v = 0.0
+        top3 = [0.0, 0.0, 0.0]
         for w_eff, nfp in nbr_refs:
             v = w_eff * float(DataStructs.TanimotoSimilarity(cfp, nfp))
-            if v > best_v:
-                best_v = v
-        out[i] = best_v
+            if v > top3[0]:
+                top3[2] = top3[1]
+                top3[1] = top3[0]
+                top3[0] = v
+            elif v > top3[1]:
+                top3[2] = top3[1]
+                top3[1] = v
+            elif v > top3[2]:
+                top3[2] = v
+        # Blend strongest congener match with multi-neighbor consensus
+        nz = [x for x in top3 if x > 0.0]
+        out[i] = (0.70 * top3[0] + 0.30 * (sum(nz) / len(nz))) if nz else 0.0
     return out

@@ -21,19 +21,31 @@ from .subformula_feasibility import _ELEM_MASS, _H_MASS, _candidate_ion_shifts
 from .smiles_validation import tautomer_metric_key
 
 
+_SECONDARY_LOSSES: tuple[tuple[str, int, float], ...] = (
+    ("O", 1, 18.010565),   # -H2O
+    ("O", 1, 27.994915),   # -CO
+    ("O", 2, 43.989829),   # -CO2
+    ("N", 1, 17.026549),   # -NH3
+)
+
+
 @lru_cache(maxsize=8192)
-def _enumerate_bond_cleavage_masses(smiles_or_key: str) -> tuple[np.ndarray, np.ndarray] | None:
-    """Enumerate sorted unique neutral fragment masses for (<=1 bond cut, 2 bond cuts)."""
+def _enumerate_bond_cleavage_masses(
+    smiles_or_key: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[tuple[float, float], ...]] | None:
+    """Enumerate sorted unique neutral masses for (<=1 cut, lvl1-NL, 2 cuts) + complementary 1-cut pairs."""
     mol = Chem.MolFromSmiles(smiles_or_key)
     if mol is None or mol.GetNumAtoms() == 0 or mol.GetNumAtoms() > 70:
         return None
     n_atoms = mol.GetNumAtoms()
     atom_masses = np.zeros(n_atoms, dtype=np.float64)
+    elem_counts: dict[str, int] = {}
     adj: list[list[tuple[int, int]]] = [[] for _ in range(n_atoms)]
     for i, atom in enumerate(mol.GetAtoms()):
         sym = atom.GetSymbol()
         if sym not in _ELEM_MASS:
             return None
+        elem_counts[sym] = elem_counts.get(sym, 0) + 1
         atom_masses[i] = _ELEM_MASS[sym] + float(atom.GetTotalNumHs()) * _H_MASS
     total_mass = float(np.sum(atom_masses))
     if total_mass <= 0.0:
@@ -51,13 +63,13 @@ def _enumerate_bond_cleavage_masses(smiles_or_key: str) -> tuple[np.ndarray, np.
 
     lvl1_masses: list[float] = [total_mass]
     lvl2_masses: list[float] = []
+    comp_pairs: list[tuple[float, float]] = []
 
-    # 1. Acyclic (bridge) 1-bond cleavages via BFS component split; also store subtree node bitmasks for O(1) 2-acyclic pairs!
+    # 1. Acyclic (bridge) 1-bond cleavages via BFS component split; store subtree bitmasks for O(1) 2-acyclic pairs
     acyclic_eids = [eid for eid, (_, _, ir) in enumerate(edges) if not ir]
     acyc_sides: list[tuple[int, float]] = []  # (bitmask_side_u, mass_side_u)
     for eid in acyclic_eids:
         u, v, _ = edges[eid]
-        # BFS from u skipping eid
         seen_mask = 1 << u
         stack = [u]
         mass_u = float(atom_masses[u])
@@ -76,7 +88,19 @@ def _enumerate_bond_cleavage_masses(smiles_or_key: str) -> tuple[np.ndarray, np.
         rem_m = total_mass - mass_u
         if 12.0 <= rem_m < total_mass - 1.0:
             lvl1_masses.append(rem_m)
+        if 18.0 <= mass_u < total_mass - 18.0 and 18.0 <= rem_m < total_mass - 18.0:
+            comp_pairs.append((round(mass_u, 6), round(rem_m, 6)))
         acyc_sides.append((seen_mask, mass_u))
+
+    # 1b. Atom-gated secondary small-neutral losses from intact / 1-bond cleavage fragments
+    active_losses = [loss_m for el, min_c, loss_m in _SECONDARY_LOSSES if elem_counts.get(el, 0) >= min_c]
+    lvl15_masses: list[float] = []
+    if active_losses:
+        for bm in set(round(x, 6) for x in lvl1_masses):
+            for loss_m in active_losses:
+                cand_m = bm - loss_m
+                if 18.0 <= cand_m < total_mass - 1.0:
+                    lvl15_masses.append(cand_m)
 
     # 2. Pairs of acyclic bond cleavages -> exact 3-fragment decomposition via bitmask inclusion
     n_acyc = len(acyc_sides)
@@ -85,16 +109,12 @@ def _enumerate_bond_cleavage_masses(smiles_or_key: str) -> tuple[np.ndarray, np.
         for j in range(i + 1, n_acyc):
             mask_j, m_j = acyc_sides[j]
             if (mask_i & mask_j) == mask_j:
-                # j strictly inside i's u-side
                 parts = (m_j, m_i - m_j, total_mass - m_i)
             elif (mask_i & mask_j) == mask_i:
-                # i strictly inside j's u-side
                 parts = (m_i, m_j - m_i, total_mass - m_j)
             elif (mask_i & mask_j) == 0:
-                # Disjoint u-sides
                 parts = (m_i, m_j, total_mass - m_i - m_j)
             else:
-                # Overlapping complements -> i's non-u side is inside j's u-side
                 parts = (total_mass - m_i, total_mass - m_j, m_i + m_j - total_mass)
             for pm in parts:
                 if 12.0 <= pm < total_mass - 1.0:
@@ -115,7 +135,6 @@ def _enumerate_bond_cleavage_masses(smiles_or_key: str) -> tuple[np.ndarray, np.
                 seen_ring_pairs.add(pair)
                 if len(seen_ring_pairs) > 220:
                     break
-                # Check if cutting e1 and e2 disconnects the ring into 2 pieces
                 u1 = edges[e1][0]
                 seen_r = 1 << u1
                 stack_r = [u1]
@@ -139,12 +158,15 @@ def _enumerate_bond_cleavage_masses(smiles_or_key: str) -> tuple[np.ndarray, np.
 
     a1 = np.unique(np.round(np.asarray(lvl1_masses, dtype=np.float64), 6))
     a1.sort()
+    a15 = np.unique(np.round(np.asarray(lvl15_masses, dtype=np.float64), 6)) if lvl15_masses else np.empty(0, dtype=np.float64)
+    a15.sort()
     if lvl2_masses:
         a2 = np.unique(np.round(np.asarray(lvl2_masses, dtype=np.float64), 6))
         a2.sort()
     else:
         a2 = np.empty(0, dtype=np.float64)
-    return a1, a2
+    uniq_pairs = tuple(sorted(set(comp_pairs)))[:64]
+    return a1, a15, a2, uniq_pairs
 
 
 def _nearest_hit(sorted_masses: np.ndarray, target: float, tol: float) -> bool:
@@ -167,17 +189,26 @@ def score_bond_cleavage_evidence(
     adduct: str | None = None,
     tol_da: float = 0.005,
     tol_ppm: float = 12.0,
+    w15: float = 0.75,
     w2: float = 0.60,
-    frag_cache: dict[str, tuple[np.ndarray, np.ndarray] | None] | None = None,
+    frag_cache: dict[str, Any] | None = None,
     cache_key: str | None = None,
 ) -> dict[str, float]:
-    """Score how well a candidate's <=2-bond topological cleavages explain MS2 peaks."""
+    """Score how well a candidate's <=2-bond topological cleavages & complementary pairs explain MS2 peaks."""
     if isinstance(mol_or_smiles, Chem.Mol):
         canon_smi = Chem.MolToSmiles(mol_or_smiles, isomericSmiles=False, canonical=True)
     else:
         mol_tmp = Chem.MolFromSmiles(str(mol_or_smiles or ""))
         if mol_tmp is None:
-            return {"frag_ev_cov": 0.0, "frag_ev_unexp_major": 1.0, "frag_ev_top5_hit": 0.0, "frag_ev_asym": -1.0}
+            return {
+                "frag_ev_cov": 0.0,
+                "frag_ev_unexp_major": 1.0,
+                "frag_ev_top5_hit": 0.0,
+                "frag_ev_asym": -1.0,
+                "frag_ev_ent_cov": 0.0,
+                "frag_ev_comp_pair": 0.0,
+                "frag_ev_comp_cov": -0.5,
+            }
         canon_smi = Chem.MolToSmiles(mol_tmp, isomericSmiles=False, canonical=True)
 
     ck = cache_key or tautomer_metric_key(canon_smi) or canon_smi
@@ -189,7 +220,15 @@ def score_bond_cleavage_evidence(
             frag_cache[ck] = levels
 
     if levels is None or ms2_mzs is None or len(ms2_mzs) == 0:
-        return {"frag_ev_cov": 0.0, "frag_ev_unexp_major": 0.0, "frag_ev_top5_hit": 0.0, "frag_ev_asym": 0.0}
+        return {
+            "frag_ev_cov": 0.0,
+            "frag_ev_unexp_major": 0.0,
+            "frag_ev_top5_hit": 0.0,
+            "frag_ev_asym": 0.0,
+            "frag_ev_ent_cov": 0.0,
+            "frag_ev_comp_pair": 0.0,
+            "frag_ev_comp_cov": 0.0,
+        }
 
     mzs_arr = np.asarray(ms2_mzs, dtype=np.float64)
     its_arr = np.asarray(ms2_intens, dtype=np.float64)
@@ -199,30 +238,49 @@ def score_bond_cleavage_evidence(
     mzs_arr = mzs_arr[valid]
     its_arr = its_arr[valid]
     if len(mzs_arr) == 0:
-        return {"frag_ev_cov": 0.0, "frag_ev_unexp_major": 0.0, "frag_ev_top5_hit": 0.0, "frag_ev_asym": 0.0}
+        return {
+            "frag_ev_cov": 0.0,
+            "frag_ev_unexp_major": 0.0,
+            "frag_ev_top5_hit": 0.0,
+            "frag_ev_asym": 0.0,
+            "frag_ev_ent_cov": 0.0,
+            "frag_ev_comp_pair": 0.0,
+            "frag_ev_comp_cov": 0.0,
+        }
 
-    a1, a2 = levels
+    a1, a15, a2, comp_pairs = levels
     base_shifts = _candidate_ion_shifts(ion_mode=int(ion_mode), adduct=adduct)
-    # H shifts [-2..+3] relative to neutral fragment (since base_shifts already covers +H and radical,
-    # shifting neutral fragment by -dh*H covers rearrangements -2H .. +3H cleanly)
     h_shifts = (-2, -1, 0, 1, 2)
     offsets = sorted({round(sh + dh * _H_MASS, 7) for sh in base_shifts for dh in h_shifts})
 
     tot_it = float(np.sum(its_arr)) + 1e-12
+    probs = its_arr / tot_it
+    ent_weights = -probs * np.log(np.clip(probs, 1e-12, 1.0))
+    tot_ent = float(np.sum(ent_weights)) + 1e-12
+
     top5_idx = set(np.argsort(-its_arr)[:5].tolist())
     top5_tot = float(np.sum(its_arr[list(top5_idx)])) + 1e-12
     cred_it = 0.0
+    cred_ent = 0.0
     unexp_maj = 0.0
     top5_hit = 0
+    matched_targets: list[tuple[float, float]] = []
 
-    for idx_p, (mz_v, it_v) in enumerate(zip(mzs_arr, its_arr)):
+    for idx_p, (mz_v, it_v, ew_v) in enumerate(zip(mzs_arr, its_arr, ent_weights)):
         tol = max(float(tol_da), float(mz_v) * float(tol_ppm) * 1e-6)
         hit_w = 0.0
         for off in offsets:
             target = float(mz_v) + off
             if _nearest_hit(a1, target, tol):
                 hit_w = 1.0
+                matched_targets.append((target, tol))
                 break
+        if hit_w == 0.0 and len(a15) > 0:
+            for off in offsets:
+                target = float(mz_v) + off
+                if _nearest_hit(a15, target, tol):
+                    hit_w = float(w15)
+                    break
         if hit_w == 0.0 and len(a2) > 0:
             for off in offsets:
                 target = float(mz_v) + off
@@ -231,20 +289,34 @@ def score_bond_cleavage_evidence(
                     break
         if hit_w > 0.0:
             cred_it += float(it_v) * hit_w
+            cred_ent += float(ew_v) * hit_w
             if idx_p in top5_idx:
                 top5_hit += 1
         elif idx_p in top5_idx:
             unexp_maj += float(it_v)
 
+    comp_hits = 0
+    if comp_pairs and matched_targets:
+        for mu, mv in comp_pairs:
+            has_u = any(abs(t - mu) <= tl for t, tl in matched_targets)
+            if has_u and any(abs(t - mv) <= tl for t, tl in matched_targets):
+                comp_hits += 1
+    comp_pair_score = float(min(1.0, comp_hits / 2.0)) if comp_pairs else 0.0
+
     cov = float(cred_it / tot_it)
+    ent_cov = float(cred_ent / tot_ent) if tot_ent > 1e-9 else cov
     unexp_frac = float(unexp_maj / top5_tot)
     top5_hit_frac = float(top5_hit / max(1, len(top5_idx)))
     asym = float(cov - 1.15 * unexp_frac)
+    comp_cov = float(0.55 * ent_cov + 0.45 * comp_pair_score - 0.50 * unexp_frac)
     return {
         "frag_ev_cov": cov,
         "frag_ev_unexp_major": unexp_frac,
         "frag_ev_top5_hit": top5_hit_frac,
         "frag_ev_asym": asym,
+        "frag_ev_ent_cov": ent_cov,
+        "frag_ev_comp_pair": comp_pair_score,
+        "frag_ev_comp_cov": comp_cov,
     }
 
 

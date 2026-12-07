@@ -175,6 +175,13 @@ def _compiled_class3_reactions() -> list[tuple[str, float, Any]]:
         ("chlorination", 33.961028, "[c;H1:1]>>[c:1]Cl"),
         ("dechlorination", -33.961028, "[c,C:1]Cl>>[*:1]"),
         ("methylenation_catechol", 12.000000, "[OX2H1:1]-[c:2]:[c:3]-[OX2H1:4]>>[c:2]1:[c:3]-[O:4]-C-[O:1]-1"),
+        ("O_glucosyl_malonylation", 248.053217, "[OX2H1:1]>>[O:1]C1OC(COC(=O)CC(=O)O)C(O)C(O)C1O"),
+        ("O_glucosyl_acetylation", 204.063388, "[OX2H1:1]>>[O:1]C1OC(COC(=O)C)C(O)C(O)C1O"),
+        ("O_glucosyl_galloylation", 314.063782, "[OX2H1:1]>>[O:1]C1OC(COC(=O)c2cc(O)c(O)c(O)c2)C(O)C(O)C1O"),
+        ("hydroxyl_plus_sulfation", 95.951730, "[c;H1:1]>>[c:1]OS(=O)(=O)O"),
+        ("hydroxyl_plus_glucuronidation", 192.027003, "[c;H1:1]>>[c:1]OC1OC(C(=O)O)C(O)C(O)C1O"),
+        ("hydroxyl_plus_glucosylation", 178.047738, "[c;H1:1]>>[c:1]O[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O"),
+        ("demethyl_plus_ortho_hydroxyl", 1.979265, "[c:1]([OX2:2][CH3]):[c;H1:3]>>[c:1]([OX2H1:2]):[c:3][OX2H1]"),
     ]
     out: list[tuple[str, float, Any]] = []
     for name, dm, rsmarts in specs:
@@ -188,7 +195,7 @@ def _compiled_class3_reactions() -> list[tuple[str, float, Any]]:
 
 
 def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 16) -> list[str]:
-    """Generate formula-preserving aromatic substituent-shift isomers (-OH, -CH3, -OCH3, -NH2, -F/Cl/Br)."""
+    """Generate formula-preserving aromatic & aliphatic substituent-shift isomers (-OH, -CH3, -OCH3, -NH2, -F/Cl/Br)."""
     if mol is None or mol.GetNumAtoms() > 75:
         return []
     arom_chs = [
@@ -196,10 +203,14 @@ def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 16) -> list[str]:
         for a in mol.GetAtoms()
         if a.GetIsAromatic() and a.GetSymbol() == "C" and a.GetTotalNumHs() >= 1
     ]
-    if not arom_chs:
-        return []
+    aliph_chs = [
+        a.GetIdx()
+        for a in mol.GetAtoms()
+        if (not a.GetIsAromatic()) and a.GetSymbol() == "C" and a.GetHybridization() == Chem.HybridizationType.SP3 and a.GetTotalNumHs() >= 1
+    ]
 
-    mobile_substs: list[tuple[int, int]] = []  # (arom_c_idx, subst_root_idx)
+    mobile_arom: list[tuple[int, int]] = []   # (arom_c_idx, subst_root_idx)
+    mobile_aliph: list[tuple[int, int]] = []  # (aliph_c_idx, subst_root_idx)
     for a in mol.GetAtoms():
         if a.GetIsAromatic() or a.GetIdx() >= mol.GetNumAtoms():
             continue
@@ -210,39 +221,46 @@ def _generate_gems_regioisomers(mol: Chem.Mol, max_out: int = 16) -> list[str]:
             if anu in (6, 7, 8, 9, 17, 35) and a.GetTotalNumHs() == {6: 3, 7: 2, 8: 1, 9: 0, 17: 0, 35: 0}[anu]:
                 nbr = nbrs[0]
                 if nbr.GetIsAromatic() and nbr.GetSymbol() == "C":
-                    mobile_substs.append((nbr.GetIdx(), a.GetIdx()))
+                    mobile_arom.append((nbr.GetIdx(), a.GetIdx()))
+                elif (not nbr.GetIsAromatic()) and nbr.GetSymbol() == "C" and anu in (6, 8) and nbr.GetHybridization() == Chem.HybridizationType.SP3:
+                    mobile_aliph.append((nbr.GetIdx(), a.GetIdx()))
         # Aromatic methoxy (-OCH3): degree-2 oxygen bonded to one aromatic C and one terminal -CH3
         elif a.GetDegree() == 2 and a.GetAtomicNum() == 8:
             ar_nbrs = [nb for nb in nbrs if nb.GetIsAromatic() and nb.GetSymbol() == "C"]
             me_nbrs = [nb for nb in nbrs if (not nb.GetIsAromatic()) and nb.GetAtomicNum() == 6 and nb.GetDegree() == 1 and nb.GetTotalNumHs() == 3]
             if len(ar_nbrs) == 1 and len(me_nbrs) == 1:
-                mobile_substs.append((ar_nbrs[0].GetIdx(), a.GetIdx()))
-
-    if not mobile_substs:
-        return []
+                mobile_arom.append((ar_nbrs[0].GetIdx(), a.GetIdx()))
 
     seen: set[str] = set()
     out: list[str] = []
     base_can = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
     seen.add(base_can)
-    for src_nbr, term_idx in mobile_substs[:6]:
-        for dst_idx in arom_chs:
-            if dst_idx == src_nbr:
-                continue
-            try:
-                rw = Chem.RWMol(mol)
-                rw.RemoveBond(src_nbr, term_idx)
-                rw.AddBond(dst_idx, term_idx, Chem.BondType.SINGLE)
-                cand_mol = rw.GetMol()
-                Chem.SanitizeMol(cand_mol)
-                can = Chem.MolToSmiles(cand_mol, isomericSmiles=True, canonical=True)
-                if "." not in can and can not in seen:
-                    seen.add(can)
-                    out.append(can)
-                    if len(out) >= max_out:
-                        return out
-            except Exception:
-                continue
+
+    def _shift_pairs(mobile_list: list[tuple[int, int]], dst_sites: list[int]) -> None:
+        if not mobile_list or not dst_sites:
+            return
+        for src_nbr, term_idx in mobile_list[:6]:
+            for dst_idx in dst_sites[:12]:
+                if dst_idx == src_nbr or dst_idx == term_idx:
+                    continue
+                try:
+                    rw = Chem.RWMol(mol)
+                    rw.RemoveBond(src_nbr, term_idx)
+                    rw.AddBond(dst_idx, term_idx, Chem.BondType.SINGLE)
+                    cand_mol = rw.GetMol()
+                    Chem.SanitizeMol(cand_mol)
+                    can = Chem.MolToSmiles(cand_mol, isomericSmiles=True, canonical=True)
+                    if "." not in can and can not in seen:
+                        seen.add(can)
+                        out.append(can)
+                        if len(out) >= max_out:
+                            return
+                except Exception:
+                    continue
+
+    _shift_pairs(mobile_arom, arom_chs)
+    if len(out) < max_out and len(aliph_chs) >= 2:
+        _shift_pairs(mobile_aliph, aliph_chs)
     return out
 
 
@@ -287,15 +305,22 @@ class Class3DeNovoGenerator:
     def _load_adjacent_vocab(self, path: Path) -> None:
         if self.vocab:
             return
-        for cand_name in ("vocab.json", "tokenizer.json", "itos.json", "dn_vocab.json"):
+        for cand_name in ("vocab.json", "tokenizer.json", "itos.json", "dn_vocab.json", "alphabet.json", "vocab.txt"):
             vp = path.parent / cand_name
             if vp.is_file():
                 try:
-                    raw = json.loads(vp.read_text(encoding="utf-8"))
-                    if isinstance(raw, (dict, list)):
-                        self.vocab = raw if isinstance(raw, dict) else {str(i): t for i, t in enumerate(raw)}
-                        self.id_to_tok = _normalize_id_to_tok(raw)
-                        return
+                    if vp.suffix == ".txt":
+                        toks = [ln.rstrip("\n") for ln in vp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        if toks:
+                            self.vocab = {str(i): t for i, t in enumerate(toks)}
+                            self.id_to_tok = {i: t for i, t in enumerate(toks)}
+                            return
+                    else:
+                        raw = json.loads(vp.read_text(encoding="utf-8"))
+                        if isinstance(raw, (dict, list)):
+                            self.vocab = raw if isinstance(raw, dict) else {str(i): t for i, t in enumerate(raw)}
+                            self.id_to_tok = _normalize_id_to_tok(raw)
+                            return
                 except Exception:
                     continue
 
@@ -333,7 +358,17 @@ class Class3DeNovoGenerator:
 
         if isinstance(obj, dict):
             self.config = dict(obj.get("config") or obj.get("hparams") or obj.get("args") or {})
-            raw_v = obj.get("vocab") or obj.get("itos") or obj.get("tokenizer") or {}
+            raw_v = (
+                obj.get("vocab")
+                or obj.get("itos")
+                or obj.get("tokenizer")
+                or obj.get("idx2char")
+                or obj.get("char2idx")
+                or obj.get("token_to_id")
+                or obj.get("tokens")
+                or obj.get("alphabet")
+                or {}
+            )
             if isinstance(raw_v, (dict, list)):
                 self.vocab = raw_v if isinstance(raw_v, dict) else {str(i): t for i, t in enumerate(raw_v)}
                 self.id_to_tok = _normalize_id_to_tok(raw_v)
@@ -343,7 +378,7 @@ class Class3DeNovoGenerator:
                 self.model = inner.to(self.device).eval()
                 self.mode = "wrapped_nn_module"
                 return
-            sd = obj.get("model_state_dict") or obj.get("state_dict") or inner
+            sd = obj.get("ema_state_dict") or obj.get("model_state_dict") or obj.get("model_state") or obj.get("state_dict") or inner
             if isinstance(sd, dict):
                 self.model = sd
                 self.metadata["n_tensors"] = len(sd)

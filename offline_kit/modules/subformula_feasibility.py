@@ -363,3 +363,41 @@ def score_multi_ce_consistency(
         return 0.0
     return float(0.55 * np.mean(covs) + 0.45 * np.min(covs))
 
+
+def compute_multi_adduct_ppm_gauss(
+    candidate_smiles: Sequence[str],
+    adduct_mz_pairs: Sequence[tuple[float, str, float, float]],
+) -> np.ndarray:
+    """Joint exact-mass compatibility across all observed adduct species `(pmz, adduct, quality_w, drift_ppm)`."""
+    n = len(candidate_smiles)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    if not adduct_mz_pairs:
+        return np.full(n, 0.5, dtype=np.float64)
+
+    out = np.full(n, 0.5, dtype=np.float64)
+    for i, smi in enumerate(candidate_smiles):
+        mol = Chem.MolFromSmiles(str(smi)) if not isinstance(smi, Chem.Mol) else smi
+        if mol is None:
+            continue
+        ex_m = float(rdMolDescriptors.CalcExactMolWt(mol))
+        w_sum = 0.0
+        g_sum = 0.0
+        g_min = 1.0
+        n_ok = 0
+        for pmz, add_s, qw, drift_ppm in adduct_mz_pairs:
+            err_ppm = adduct_ppm_error(ex_m, float(pmz), str(add_s), timstof_ppm_corr=float(drift_ppm))
+            if err_ppm is None or not np.isfinite(err_ppm):
+                continue
+            g = float(np.exp(-0.5 * (min(abs(float(err_ppm)), 30.0) / 3.5) ** 2))
+            w = max(0.1, float(qw))
+            g_sum += w * g
+            w_sum += w
+            if g < g_min:
+                g_min = g
+            n_ok += 1
+        if n_ok > 0 and w_sum > 0.0:
+            w_mean = g_sum / w_sum
+            out[i] = float(0.65 * w_mean + 0.35 * g_min) if n_ok >= 2 else float(w_mean)
+    return np.nan_to_num(out, nan=0.5, posinf=1.0, neginf=0.0)
+

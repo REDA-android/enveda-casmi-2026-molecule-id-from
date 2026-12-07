@@ -41,6 +41,7 @@ from .spectrum_prep import (
 )
 from .subformula_feasibility import (
     compute_formula_posterior,
+    compute_multi_adduct_ppm_gauss,
     score_multi_ce_consistency,
     score_subformula_feasibility,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "compute_formula_posterior",
     "compute_intra_query_features",
     "compute_isotope_m2_match",
+    "compute_multi_adduct_ppm_gauss",
     "compute_rank_stability_features",
     "deisotope_ms2_peaks",
     "detect_isotope_m2_signature",

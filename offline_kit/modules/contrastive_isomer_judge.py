@@ -45,6 +45,10 @@ _CONTRASTIVE_MOTIFS: list[tuple[str, str, tuple[float, ...], float, bool]] = [
     ("feruloyl_ester", "COc1cc(/C=C/C(=O)[OX2][#6])ccc1O", (176.047344, 194.057909), 1.6, True),
     ("malonyl_conjugate", "[OX2][CX3](=O)[CH2][CX3](=O)[OX2H1,OX1-]", (86.000394, 43.989829), 1.7, True),
     ("acylcarnitine", "[NX4+]([CH3])([CH3])([CH3])[CH2][CH]([OX2][CX3]=O)[CH2][CX3](=O)[OX2H1,OX1-]", (59.073499,), 1.8, False),
+    ("hexose_C_glycoside", "[c][CX4]1[OX2][CX4]([CX4][OX2H1])[CX4]([OX2H1])[CX4]([OX2H1])[CX4]1[OX2H1]", (120.042259, 90.031694, 150.052824), 1.9, True),
+    ("catechol_B_ring_RDA", "c1cc([OX2H1])c([OX2H1])cc1[CX3,CX4]", (), 1.4, False),
+    ("acyl_glycine", "[CX3](=O)[NX3H1][CH2][CX3](=O)[OX2H1,OX1-]", (75.032028,), 1.7, True),
+    ("taurine_conjugate", "[NX3H1][CH2][CH2][SX4](=O)(=O)[OX2H1,OX1-]", (125.014665,), 1.8, True),
 ]
 
 # Companion diagnostic low-m/z product ions (positively or negatively charged exact m/z):
@@ -65,6 +69,9 @@ _DIAGNOSTIC_FRAG_IONS: dict[str, tuple[float, ...]] = {
     "coumaroyl_ester": (147.044056, 163.040068, 119.050239),
     "feruloyl_ester": (177.054621, 193.050633),
     "acylcarnitine": (85.028406, 144.101905),
+    "catechol_B_ring_RDA": (137.023320, 135.008768),
+    "acyl_glycine": (76.039305, 74.024753),
+    "taurine_conjugate": (124.007388, 79.957363, 106.980840),
 }
 
 
