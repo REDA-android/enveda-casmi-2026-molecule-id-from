@@ -188,16 +188,77 @@ def _apply_v19_fiora_isomer_rerank():
             cands_map[mid] = lst
 
     ordered_cands = {m: cands_map[m] for m in (neg_mids + pos_mids)}
-    if not ordered_cands:
-        print('[titan-v19 FIORA] 0 eligible queries, skipping.', flush=True)
-        return
-
     fi_scorer_dir = str(fi_hits[0].parent)
     if fi_scorer_dir not in sys.path:
         sys.path.insert(0, fi_scorer_dir)
     import fiora_score as fs
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
-    fs.setup(device=dev)
+
+    # Py3.13-safe offline FIORA setup: install pure-Python wheels only + pure-PyTorch torch_scatter shim (no cp312 wheel crash!)
+    if not fs._S:
+        import glob, subprocess, warnings
+        fi_root = str(fi_hits[0].parent.parent)
+        site = '/kaggle/working/fiora_site'
+        os.makedirs(site, exist_ok=True)
+        pure_whls = sorted(w for w in glob.glob(os.path.join(fi_root, '**', '*.whl'), recursive=True) if 'none-any' in os.path.basename(w))
+        if pure_whls:
+            r_pip = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '--no-index', '--no-deps', '--target', site] + pure_whls, capture_output=True, text=True)
+            assert r_pip.returncode == 0, f'FIORA pure-wheel install failed: {r_pip.stderr[-300:]}'
+        ts_dir = os.path.join(site, 'torch_scatter')
+        if not os.path.isdir(ts_dir):
+            os.makedirs(ts_dir, exist_ok=True)
+            with open(os.path.join(ts_dir, '__init__.py'), 'w') as _f:
+                _f.write(
+                    "import torch\n"
+                    "def scatter_add(src, index, dim=-1, out=None, dim_size=None):\n"
+                    "    if out is None:\n"
+                    "        sz = list(src.shape)\n"
+                    "        sz[dim] = int(index.max().item()) + 1 if dim_size is None else dim_size\n"
+                    "        out = torch.zeros(sz, dtype=src.dtype, device=src.device)\n"
+                    "    idx = index\n"
+                    "    while idx.dim() < src.dim(): idx = idx.unsqueeze(-1)\n"
+                    "    return out.scatter_add(dim, idx.expand_as(src), src)\n"
+                    "def scatter_mean(src, index, dim=-1, out=None, dim_size=None):\n"
+                    "    s = scatter_add(src, index, dim=dim, out=out, dim_size=dim_size)\n"
+                    "    cnt = scatter_add(torch.ones_like(src), index, dim=dim, dim_size=s.shape[dim]).clamp_min(1)\n"
+                    "    return s / cnt\n"
+                    "def scatter(src, index, dim=-1, out=None, dim_size=None, reduce='sum'):\n"
+                    "    return scatter_mean(src, index, dim, out, dim_size) if reduce == 'mean' else scatter_add(src, index, dim, out, dim_size)\n"
+                )
+        if site not in sys.path:
+            sys.path.insert(0, site)
+        fi_src = os.path.join(fi_root, 'source')
+        if fi_src not in sys.path:
+            sys.path.insert(0, fi_src)
+        warnings.filterwarnings('ignore')
+        import torch_geometric  # noqa: F401
+        from fiora.GNN.FioraModel import FioraModel
+        from fiora.MS.SimulationFramework import SimulationFramework
+        from fiora.GNN.AtomFeatureEncoder import AtomFeatureEncoder
+        from fiora.GNN.BondFeatureEncoder import BondFeatureEncoder
+        from fiora.GNN.CovariateFeatureEncoder import CovariateFeatureEncoder
+        from fiora.MOL.Metabolite import Metabolite
+        state_p = sorted(glob.glob(os.path.join(fi_root, '**', 'fiora_OS_v1.0.0_state.pt'), recursive=True))[0]
+        model = FioraModel.load_from_state_dict(state_p.replace('_state.pt', '.pt')).eval().to(dev)
+        sets = model.model_params.get('setup_features_categorical_set')
+        node = AtomFeatureEncoder(feature_list=['symbol', 'num_hydrogen', 'ring_type'])
+        bond = BondFeatureEncoder(feature_list=['bond_type', 'ring_type'])
+        setup_enc = CovariateFeatureEncoder(feature_list=['collision_energy', 'molecular_weight', 'precursor_mode', 'instrument', 'element_composition'], sets_overwrite=sets)
+        rt_enc = CovariateFeatureEncoder(feature_list=['molecular_weight', 'precursor_mode', 'instrument'], sets_overwrite=sets)
+        setup_enc.normalize_features['collision_energy']['max'] = 100.0
+        setup_enc.normalize_features['molecular_weight']['max'] = 1000.0
+        rt_enc.normalize_features['molecular_weight']['max'] = 1000.0
+        fs._S.update(torch=torch, model=model, sim=SimulationFramework(None, dev=dev), Metabolite=Metabolite, node=node, bond=bond, setup_enc=setup_enc, rt_enc=rt_enc)
+        # Verify real CUDA/Py3.13 forward pass immediately!
+        _m_test = fs.make_metabolite('Cn1cnc2c1c(=O)n(C)c(=O)n2C', '[M+H]+', 40.0)
+        assert _m_test is not None
+        _pm_t, _pi_t = fs.predict(_m_test, '[M+H]+', 40.0)
+        assert len(_pi_t) > 0 and np.isfinite(_pi_t).all() and float(_pi_t.sum()) > 0
+        print(f'[titan-v19 FIORA Py3.13-SAFE SETUP & CUDA FORWARD OK] dev={dev}, peaks={len(_pi_t)}', flush=True)
+
+    if not ordered_cands:
+        print('[titan-v19 FIORA] 0 eligible low-lib queries in commit smoke (CUDA setup verified!).', flush=True)
+        return
 
     # Run FIORA within strict time budget (negative/ICE-blind scored FIRST!)
     fiora_out = fs.score_candidates(
